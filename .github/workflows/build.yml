@@ -1,10 +1,10 @@
-name: Build Andy Smart Home
+name: Build Andy Smart Home Full
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - andy-smarthome-servo
+      - andy-smarthome-full
 
 permissions:
   contents: read
@@ -42,9 +42,25 @@ jobs:
       - name: Upload firmware and config
         uses: actions/upload-artifact@v7
         with:
-          name: andy-smarthome-servo-esp32s3-128x64
+          name: andy-smarthome-full-firmware
           path: |
             build/merged-binary.bin
             sdkconfig
             ANDY_SMARTHOME.md
+          if-no-files-found: error
+
+  android:
+    name: Build signed Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Assemble APK with Android SDK
+        shell: bash
+        run: bash apps/andy-android/build-apk.sh
+      - name: Upload verified APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: andy-smarthome-android
+          path: apps/andy-android/out/Andy_SmartHome_Android.apk
           if-no-files-found: error
