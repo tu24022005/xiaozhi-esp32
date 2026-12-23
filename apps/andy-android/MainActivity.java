@@ -1,6 +1,12 @@
 package vn.andy.smarthome;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.ActivityNotFoundException;
+import android.speech.RecognizerIntent;
+import java.util.ArrayList;
+import org.json.JSONObject;
 import android.os.Bundle;
 import android.graphics.Color;
 import android.net.Uri;
@@ -22,6 +28,9 @@ public class MainActivity extends Activity {
     private EditText address;
     private TextView status;
     private volatile String host="";
+    private static final int SPEECH_REQUEST=410;
+    private String voiceHost="";
+    private Button voiceButton;
     private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
     private TextView text(String v,int size,int color){
         TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);return t;
@@ -66,7 +75,7 @@ public class MainActivity extends Activity {
         LinearLayout top=new LinearLayout(this);top.setOrientation(LinearLayout.VERTICAL);
         top.setPadding(dp(16),dp(12),dp(16),dp(10));top.setBackgroundColor(SURFACE);
         TextView title=text("Andy Smart Home",23,INK);title.setTypeface(null,android.graphics.Typeface.BOLD);top.addView(title);
-        top.addView(text("ESP32-S3 · Điều khiển qua Wi-Fi nội bộ",13,MUTED));
+        top.addView(text("ESP32-S3 · Wi-Fi nội bộ · Giọng nói tiếng Việt",13,MUTED));
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         address=new EditText(this);address.setSingleLine(true);address.setTextSize(15);address.setTextColor(INK);
         address.setHintTextColor(MUTED);address.setHint("IP ESP32");
@@ -86,6 +95,11 @@ public class MainActivity extends Activity {
             }
         });row.addView(reload,new LinearLayout.LayoutParams(dp(54),dp(48)));top.addView(row);
         status=text("Điện thoại và ESP32 cần cùng mạng Wi-Fi tin cậy.",13,MUTED);top.addView(status);
+        voiceButton=button("🎙  Ra lệnh bằng giọng nói");
+        voiceButton.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){startVoice();}
+        });
+        top.addView(voiceButton,new LinearLayout.LayoutParams(-1,dp(48)));
         page.addView(top,new LinearLayout.LayoutParams(-1,-2));
         web=new WebView(this);web.setBackgroundColor(BG);
         WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);
@@ -114,6 +128,67 @@ public class MainActivity extends Activity {
         });
         page.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(page);page.requestApplyInsets();
+    }
+    private void startVoice(){
+        if(web==null||host.isEmpty()||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
+            status.setText("Kết nối IP ESP32 và nhập mã truy cập trên web trước.");return;
+        }
+        voiceHost=host;
+        Intent intent=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"vi-VN");
+        intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS,3);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT,"Ví dụ: Bật quạt một, tắt máy bơm, mở cửa");
+        try { startActivityForResult(intent,SPEECH_REQUEST); }
+        catch(ActivityNotFoundException|SecurityException e){
+            voiceHost="";
+            status.setText("Máy chưa có dịch vụ nhận dạng giọng nói. Kiểm tra ứng dụng Google / nhập giọng nói.");
+        }
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request!=SPEECH_REQUEST)return;
+        final String expectedHost=voiceHost;voiceHost="";
+        if(result!=RESULT_OK||data==null){status.setText("Đã hủy hoặc chưa nhận được giọng nói.");return;}
+        if(expectedHost.isEmpty()||!expectedHost.equals(host)){
+            status.setText("Kết nối đã thay đổi. Hãy ra lệnh lại.");return;
+        }
+        ArrayList<String> phrases=data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+        if(phrases==null||phrases.isEmpty()||phrases.get(0)==null){
+            status.setText("Chưa nghe rõ. Bấm micro và thử lại.");return;
+        }
+        final String phrase=phrases.get(0);
+        final VoiceCommands.Cmd cmd=VoiceCommands.parse(phrase);
+        if(cmd==null){
+            status.setText("Chưa hiểu: "+phrase);
+            new AlertDialog.Builder(this).setTitle("Chưa nhận ra lệnh")
+                .setMessage("Đã nghe: "+phrase+"\n\nVí dụ: Bật quạt một, tắt quạt hai, bật máy bơm, mở cửa, đóng cửa, tắt tất cả tải, thử còi.")
+                .setPositiveButton("OK",null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Xác nhận lệnh")
+            .setMessage("Đã nghe: "+phrase+"\n\nThực hiện: "+cmd.label+"?")
+            .setNegativeButton("Hủy",null)
+            .setPositiveButton("Thực hiện",new android.content.DialogInterface.OnClickListener(){
+                @Override public void onClick(android.content.DialogInterface dialog,int which){sendVoiceCommand(cmd,expectedHost);}
+            }).show();
+    }
+    private void sendVoiceCommand(VoiceCommands.Cmd cmd,String expectedHost){
+        if(web==null||!expectedHost.equals(host)||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
+            status.setText("Mất kết nối hoặc đổi IP. Hãy kết nối lại.");return;
+        }
+        // Only the fixed allowlist selector is injected, never the speech transcript.
+        String js="(function(){try{if(typeof connected==='undefined'||!connected)return 'disconnected';"+
+            "var b=document.querySelector("+JSONObject.quote(cmd.selector)+");"+
+            "if(!b)return 'missing';if(b.disabled)return 'locked';b.click();return 'sent';"+
+            "}catch(e){return 'error';}})()";
+        web.evaluateJavascript(js,new ValueCallback<String>(){
+            @Override public void onReceiveValue(String value){
+                if("\"sent\"".equals(value))status.setText("Đã gửi lệnh: "+cmd.label+" · Xem kết quả ở trang điều khiển.");
+                else if("\"locked\"".equals(value))status.setText("Thiết bị chưa được cấp quyền hoặc đang bận. Kiểm tra trên web.");
+                else status.setText("Chưa gửi lệnh. Kiểm tra kết nối, mã truy cập và firmware.");
+            }
+        });
     }
     @Override protected void onDestroy(){
         if(web!=null){web.stopLoading();web.destroy();}super.onDestroy();
