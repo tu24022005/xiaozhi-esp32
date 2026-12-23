@@ -1,66 +1,27 @@
-name: Build Andy Smart Home Full
-
+name: Build Andy Smart Home Voice APK
 on:
   workflow_dispatch:
   push:
     branches:
-      - andy-smarthome-full
-
+      - andy-smarthome-app-voice
 permissions:
   contents: read
-
 concurrency:
-  group: andy-smarthome-${{ github.ref }}
+  group: andy-voice-${{ github.ref }}
   cancel-in-progress: true
-
 jobs:
-  build:
-    name: Build ESP32-S3 128x64 Vietnamese Hi Andy
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    container:
-      image: espressif/idf:release-v6.1
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-      - name: Build firmware
-        shell: bash
-        run: |
-          source "$IDF_PATH/export.sh"
-          python scripts/build.py bread-compact-wifi --name bread-compact-wifi-128x64 \
-            --language vi-VN --wake-word wn9_hiandy_tts2 --wake-word-display-name "Hi Andy"
-      - name: Verify firmware config
-        shell: bash
-        run: |
-          grep -q '^CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y$' sdkconfig
-          grep -q '^CONFIG_SPIRAM_MODE_OCT=y$' sdkconfig
-          grep -q '^CONFIG_OLED_SSD1306_128X64=y$' sdkconfig
-          grep -q '^CONFIG_LANGUAGE_VI_VN=y$' sdkconfig
-          grep -q '^CONFIG_USE_AFE_WAKE_WORD=y$' sdkconfig
-          grep -q '^CONFIG_SR_WN_WN9_HIANDY_TTS2=y$' sdkconfig
-          test -s build/merged-binary.bin
-      - name: Upload firmware and config
-        uses: actions/upload-artifact@v7
-        with:
-          name: andy-smarthome-full-firmware
-          path: |
-            build/merged-binary.bin
-            sdkconfig
-            ANDY_SMARTHOME.md
-          if-no-files-found: error
-
   android:
-    name: Build signed Android APK
+    name: Build and test signed Voice APK
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Assemble APK with Android SDK
+      - name: Test voice parser and assemble APK with Android SDK
         shell: bash
         run: bash apps/andy-android/build-apk.sh
-      - name: Upload verified APK
+      - name: Upload signed APK
         uses: actions/upload-artifact@v7
         with:
-          name: andy-smarthome-android
-          path: apps/andy-android/out/Andy_SmartHome_Android.apk
+          name: andy-smarthome-voice-android
+          path: apps/andy-android/out/Andy_SmartHome_Voice.apk
           if-no-files-found: error
