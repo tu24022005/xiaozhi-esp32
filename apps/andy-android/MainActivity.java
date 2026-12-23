@@ -56,10 +56,12 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         LinearLayout page=new LinearLayout(this);page.setOrientation(LinearLayout.VERTICAL);page.setBackgroundColor(BG);
-        page.setOnApplyWindowInsetsListener((v,insets)->{
-            v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
-            return insets;
+        page.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener(){
+            @Override public WindowInsets onApplyWindowInsets(View v,WindowInsets insets){
+                v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+                return insets;
+            }
         });
         LinearLayout top=new LinearLayout(this);top.setOrientation(LinearLayout.VERTICAL);
         top.setPadding(dp(16),dp(12),dp(16),dp(10));top.setBackgroundColor(SURFACE);
@@ -71,11 +73,17 @@ public class MainActivity extends Activity {
         address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
         address.setText(getPreferences(MODE_PRIVATE).getString("last_ip",""));
         address.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
-        address.setOnEditorActionListener((v,id,event)->{if(id==android.view.inputmethod.EditorInfo.IME_ACTION_GO){connect();return true;}return false;});
+        address.setOnEditorActionListener(new TextView.OnEditorActionListener(){
+            @Override public boolean onEditorAction(TextView v,int id,android.view.KeyEvent event){
+                if(id==android.view.inputmethod.EditorInfo.IME_ACTION_GO){connect();return true;}return false;
+            }
+        });
         row.addView(address,new LinearLayout.LayoutParams(0,dp(52),1));
-        Button go=button("Kết nối");go.setOnClickListener(v->connect());row.addView(go);
-        Button reload=button("↻");reload.setContentDescription("Tải lại trang điều khiển");reload.setOnClickListener(v->{
-            if(!host.isEmpty()){status.setText("Đang tải lại…");web.loadUrl("http://"+host+":8080/");}
+        Button go=button("Kết nối");go.setOnClickListener(new View.OnClickListener(){@Override public void onClick(View v){connect();}});row.addView(go);
+        Button reload=button("↻");reload.setContentDescription("Tải lại trang điều khiển");reload.setOnClickListener(new View.OnClickListener(){
+            @Override public void onClick(View v){
+                if(!host.isEmpty()){status.setText("Đang tải lại…");web.loadUrl("http://"+host+":8080/");}
+            }
         });row.addView(reload,new LinearLayout.LayoutParams(dp(54),dp(48)));top.addView(row);
         status=text("Điện thoại và ESP32 cần cùng mạng Wi-Fi tin cậy.",13,MUTED);top.addView(status);
         page.addView(top,new LinearLayout.LayoutParams(-1,-2));
