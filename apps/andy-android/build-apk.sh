@@ -23,6 +23,6 @@ trap 'rm -f "$key"' EXIT
 keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias andytest \
   -dname 'CN=Andy Smart Home Test Build' -keyalg RSA -keysize 2048 -validity 10000 -storetype JKS -noprompt
 "$bt/apksigner" sign --ks "$key" --ks-key-alias andytest --ks-pass pass:android --key-pass pass:android \
-  --out "$out/Andy_SmartHome_Voice.apk" "$out/aligned.apk"
-"$bt/apksigner" verify --verbose "$out/Andy_SmartHome_Voice.apk"
-"$bt/aapt" dump badging "$out/Andy_SmartHome_Voice.apk"
+  --out "$out/Andy_SmartHome_V2.apk" "$out/aligned.apk"
+"$bt/apksigner" verify --verbose "$out/Andy_SmartHome_V2.apk"
+"$bt/aapt" dump badging "$out/Andy_SmartHome_V2.apk"
