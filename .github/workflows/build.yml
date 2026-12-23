@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - andy-smarthome
+      - andy-smarthome-servo
 
 permissions:
   contents: read
@@ -42,7 +42,7 @@ jobs:
       - name: Upload firmware and config
         uses: actions/upload-artifact@v7
         with:
-          name: andy-smarthome-esp32s3-128x64
+          name: andy-smarthome-servo-esp32s3-128x64
           path: |
             build/merged-binary.bin
             sdkconfig
