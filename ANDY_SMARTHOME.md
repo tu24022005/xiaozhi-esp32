@@ -12,6 +12,7 @@ Giữ các GPIO mic 4/5/6, ampli 7/15/16, OLED 41/42. Các GPIO trong bảng sau
 | IN2 relay: quạt 2 | 9 |
 | IN3 relay: bơm | 10 |
 | IN4 relay | bỏ trống |
+| SG90 tín hiệu | 12 (nguồn ngoài 5V, GND chung) |
 | MQ-2 AO | 1 (qua mạch chia áp khi cấp 5V) |
 | Cảm biến lửa DO | 2 (đầu ra chỉ 3,3V) |
 
@@ -21,7 +22,7 @@ MQ-2 chạy 5V đúng thông số module thông dụng; nếu AO tối đa 5V, c
 
 ## Build / nạp
 
-Workflow **Build Andy Smart Home** chỉ chạy đúng biến thể OLED 128×64 khi push nhánh andy-smarthome; có thể chạy thủ công trên nhánh này. ESP-IDF 6.1, flash 16MB, PSRAM Octal, vi-VN, wn9_hiandy_tts2. Tải artifact ZIP nếu tất cả bước thành công. Giữ firmware Builder gốc để khôi phục. Chỉ sử dụng merged-binary.bin với công cụ nạp phù hợp cho binary gộp tại địa chỉ 0x0. Nạp có thể thay đổi dữ liệu Wi-Fi/cấu hình, cần cấu hình lại. Không flash nếu chưa kiểm tra bo, pin và đã ngắt tải. 
+Workflow **Build Andy Smart Home** chỉ chạy đúng biến thể OLED 128×64 khi push nhánh andy-smarthome-servo; có thể chạy thủ công trên nhánh này. ESP-IDF 6.1, flash 16MB, PSRAM Octal, vi-VN, wn9_hiandy_tts2. Tải artifact ZIP nếu tất cả bước thành công. Giữ firmware Builder gốc để khôi phục. Chỉ sử dụng merged-binary.bin với công cụ nạp phù hợp cho binary gộp tại địa chỉ 0x0. Nạp có thể thay đổi dữ liệu Wi-Fi/cấu hình, cần cấu hình lại. Không flash nếu chưa kiểm tra bo, pin và đã ngắt tải. 
 
 ## Web
 
@@ -36,4 +37,9 @@ Workflow **Build Andy Smart Home** chỉ chạy đúng biến thể OLED 128×64
 - self.smarthome.all_off: tắt các tải.
 - self.smarthome.status: trạng thái lệnh và ADC/DO thô, không hiệu chuẩn.
 - Mã gốc điều khiển đèn mẫu GPIO18 đã bỏ để không nhầm với tải mô hình.
-- Servo, LED RGB, đèn và ESP8266 không được đưa vào bản này.
+- self.smarthome.set_door: open=true mở cửa mô hình, open=false đóng cửa mô hình; không có phản hồi vị trí.
+- LED RGB, đèn và ESP8266 không được đưa vào bản này.
+
+## SG90 cửa mô hình
+
+Dây vàng/cam tín hiệu vào GPIO12, dây đỏ vào nguồn ngoài 5V phù hợp đủ dòng cho servo (không cấp qua 3V3 ESP32); dây nâu vào GND chung. Không tự ý nối chung hai đường 5V của các nguồn. Tắt nguồn trước khi đấu. Kiểm tra tương thích tín hiệu 3,3V của servo, nếu không thì dùng bộ đệm logic thích hợp. Chỉ cho mô hình cửa nhẹ, không dùng khóa/cửa thật. Thử không gắn tay truyền động trước. Khi đã kiểm tra, trên web tích ô xác nhận và bấm Cấp quyền servo; riêng biệt với quyền relay. Không phát xung đến khi có lệnh rõ ràng. Mở/đóng bằng web hoặc giọng nói "Hi Andy, mở cửa" / "Hi Andy, đóng cửa". PWM LEDC 50 Hz, 1,0 ms đóng và 1,5 ms mở (vị trí thử bảo thủ; không phải góc tuyệt đối; chỉnh cơ khí sau khi test). Tự ngắt PWM sau khoảng 1,2–1,45 s để không giữ lực; không có phản hồi vị trí. Ngắt Wi-Fi sẽ ngắt PWM và khóa quyền servo; không tự di chuyển. Nút Ngắt quyền servo dừng phát PWM khi đang chạy. Không tự điều khiển servo theo gas/lửa. Không chạm vào cơ cấu quay; ngắt nguồn nếu kẹt/rung/nóng. Khởi động lại có thể phát sinh chuyển động ngoài dự kiến từ phần cứng servo; không có fail-safe phần cứng.
