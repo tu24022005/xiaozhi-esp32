@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -36,6 +37,18 @@ class SmartHomeController {
     bool door_pin_ok_ = false, door_pwm_ready_ = false, door_fault_ = false, door_armed_ = false;
     int door_target_ = -1;
     int64_t door_deadline_ = 0;
+
+    // Active-high external buzzer driver, with hardware pulldown. This is a
+    // supervised educational model, NOT a fire/gas detection or suppression system.
+    static constexpr gpio_num_t buzzer_pin_ = GPIO_NUM_11;
+    static constexpr int64_t demo_pump_us_ = 5LL * 1000 * 1000;
+    static constexpr int gas_hysteresis_ = 100;
+    bool buzzer_pin_ok_ = false, buzzer_fault_ = false, buzzer_on_ = false;
+    bool alarm_armed_ = false, gas_alarm_ = false, gas_fault_ = false, flame_alarm_ = false;
+    int gas_threshold_ = -1, flame_active_ = -1;
+    unsigned gas_count_ = 0, flame_count_ = 0, gas_valid_count_ = 0;
+    int64_t buzzer_test_deadline_ = 0;
+    bool pump_demo_armed_ = false, auto_pump_running_ = false;
 
     std::mutex mutex_;
     std::array<bool, 3> on_{};
@@ -68,13 +81,14 @@ class SmartHomeController {
         if (gpio_set_level(pins_[i], Level(on)) != ESP_OK) return false;
         if (i == 2) {
             if (on && !on_[i]) pump_deadline_ = esp_timer_get_time() + pump_limit_us_;
-            if (!on) pump_deadline_ = 0;
+            if (!on) { pump_deadline_ = 0; auto_pump_running_ = false; }
         }
         on_[i] = on;
         return true;
     }
 
     bool AllOffLocked() {
+        pump_demo_armed_ = false;
         if (!armed_) return false;
         bool ok = true;
         for (int i = 0; i < 3; ++i) {
@@ -180,6 +194,143 @@ class SmartHomeController {
             "; chưa xác nhận vị trí thực. PWM tự ngắt sau khoảng 1,2 giây."};
     }
 
+    int ReadGasLocked() {
+        int value = -1;
+        if (adc_ && adc_oneshot_read(adc_, ADC_CHANNEL_0, &value) != ESP_OK) value = -1;
+        return value;
+    }
+
+    static bool GasValid(int v) { return v > 0 && v < 4095; }
+
+    static void Debounce(bool desired, bool& state, unsigned& count) {
+        if (desired == state) { count = 0; return; }
+        if (++count >= 3) { state = desired; count = 0; }
+    }
+
+    bool WriteBuzzerLocked(bool on) {
+        if (!buzzer_pin_ok_ || buzzer_fault_) return false;
+        if (gpio_set_level(buzzer_pin_, on ? 1 : 0) != ESP_OK) {
+            buzzer_fault_ = true;
+            buzzer_on_ = false;
+            gpio_set_level(buzzer_pin_, 0);
+            ESP_LOGE(TAG, "Buzzer GPIO11 write failed");
+            return false;
+        }
+        buzzer_on_ = on;
+        return true;
+    }
+
+    ToolResult ConfigureAlarm(int flame, int threshold) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!network_available_ || !timer_ok_ || !buzzer_pin_ok_ || buzzer_fault_ || alarm_armed_)
+            return std::unexpected(std::string("Không thể cấp quyền cảnh báo; kiểm tra GPIO11, mạng và timer hoặc tắt cấu hình cũ."));
+        if (flame != -1 && (flame < 0 || flame > 1 || !flame_ok_ || gpio_get_level(GPIO_NUM_2) == flame))
+            return std::unexpected(std::string("Hãy chọn mức kích hoạt DO đối lập với mức không kích ở điều kiện thử ban đầu."));
+        if (threshold != -1) {
+            const int raw = ReadGasLocked();
+            if (threshold <= gas_hysteresis_ || threshold >= 4095 || !GasValid(raw) ||
+                raw >= threshold - gas_hysteresis_)
+                return std::unexpected(std::string("MQ-2 cần giá trị nền hợp lệ 1..4094, thấp hơn ngưỡng thử ít nhất 100. Sửa dây/chia áp và đo lại trước."));
+        }
+        if (!WriteBuzzerLocked(false)) return std::unexpected(std::string("GPIO còi lỗi."));
+        gas_threshold_ = threshold;
+        flame_active_ = flame;
+        gas_alarm_ = gas_fault_ = flame_alarm_ = false;
+        gas_count_ = flame_count_ = gas_valid_count_ = 0;
+        buzzer_test_deadline_ = 0;
+        alarm_armed_ = true;
+        ESP_LOGI(TAG, "Demo alert armed: gas=%d flame=%d GPIO11", threshold, flame);
+        return ReturnValue{std::string("Đã bật giám sát tín hiệu mô hình, không phải thiết bị báo cháy/gas đạt chuẩn.")};
+    }
+
+    ToolResult DisableAlarm() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        alarm_armed_ = false;
+        pump_demo_armed_ = false;
+        gas_alarm_ = gas_fault_ = flame_alarm_ = false;
+        gas_threshold_ = flame_active_ = -1;
+        buzzer_test_deadline_ = 0;
+        bool ok = WriteBuzzerLocked(false);
+        if (auto_pump_running_ && !DriveLocked(2, false)) ok = false;
+        if (!ok) return std::unexpected(std::string("Không xác nhận được đầu ra tắt. Ngắt nguồn còi/bơm."));
+        return ReturnValue{std::string("Đã ngắt giám sát mô hình và còi.")};
+    }
+
+    ToolResult TestBuzzer() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!alarm_armed_ || !network_available_ || !timer_ok_ || buzzer_fault_ || !buzzer_pin_ok_)
+            return std::unexpected(std::string("Chưa cấp quyền còi hoặc có lỗi GPIO."));
+        buzzer_test_deadline_ = esp_timer_get_time() + 2000000;
+        return ReturnValue{std::string("Đã yêu cầu thử còi khoảng 2 giây.")};
+    }
+
+    ToolResult ArmPumpDemo() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const int raw = ReadGasLocked();
+        if (!network_available_ || !armed_ || !timer_ok_ || !alarm_armed_ || buzzer_fault_ ||
+            gas_threshold_ < 0 || flame_active_ < 0 || !GasValid(raw) ||
+            raw >= gas_threshold_ - gas_hysteresis_ || gas_alarm_ || gas_fault_ ||
+            flame_alarm_ || gpio_get_level(GPIO_NUM_2) == flame_active_ || on_[2] || pump_demo_armed_)
+            return std::unexpected(std::string("Chỉ cho phép một lần thử bơm khi relay/còi/sensor đã cấu hình, gas nền hợp lệ và DO lửa chưa kích hoạt."));
+        pump_demo_armed_ = true;
+        return ReturnValue{std::string("Đã cho phép một lần thử bơm nước DC tối đa 5 giây bằng tín hiệu lửa giả lập.")};
+    }
+
+    ToolResult CancelPumpDemo() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pump_demo_armed_ = false;
+        if (auto_pump_running_ && !DriveLocked(2, false))
+            return std::unexpected(std::string("Lỗi tắt tín hiệu bơm. Ngắt nguồn tải."));
+        return ReturnValue{std::string("Đã hủy chế độ bơm mô hình.")};
+    }
+
+    void TickAlarmLocked(int64_t now) {
+        if (!alarm_armed_) {
+            if (auto_pump_running_) DriveLocked(2, false);
+            return;
+        }
+        const bool flame_before = flame_alarm_;
+        const int gas_sample = gas_threshold_ >= 0 ? ReadGasLocked() : -1;
+        if (gas_threshold_ >= 0) {
+            const int v = gas_sample;
+            if (!GasValid(v)) {
+                gas_fault_ = true;
+                gas_valid_count_ = gas_count_ = 0;
+            } else {
+                if (gas_valid_count_ < 3) ++gas_valid_count_;
+                if (gas_valid_count_ >= 3) gas_fault_ = false;
+                Debounce(gas_alarm_ ? v >= gas_threshold_ - gas_hysteresis_ : v >= gas_threshold_,
+                         gas_alarm_, gas_count_);
+            }
+        }
+        if (flame_active_ >= 0 && flame_ok_)
+            Debounce(gpio_get_level(GPIO_NUM_2) == flame_active_, flame_alarm_, flame_count_);
+
+        const bool gas_block = gas_alarm_ || gas_fault_;
+        const bool gas_healthy_now = gas_threshold_ >= 0 && GasValid(gas_sample) &&
+            gas_sample < gas_threshold_ - gas_hysteresis_ && !gas_block;
+        if (gas_block || buzzer_fault_ || !network_available_) pump_demo_armed_ = false;
+        if (auto_pump_running_ && (!flame_alarm_ || !gas_healthy_now || buzzer_fault_ || !network_available_))
+            DriveLocked(2, false);
+
+        if (pump_demo_armed_ && !flame_before && flame_alarm_) {
+            pump_demo_armed_ = false; // one supervised pulse, never retriggers without local approval
+            if (network_available_ && armed_ && timer_ok_ && !on_[2] && gas_healthy_now &&
+                !buzzer_fault_ && DriveLocked(2, true)) {
+                auto_pump_running_ = true;
+                pump_deadline_ = now + demo_pump_us_;
+                ESP_LOGI(TAG, "Demo flame signal: pump ON for at most 5s");
+            }
+        }
+        if (buzzer_test_deadline_ && now >= buzzer_test_deadline_) buzzer_test_deadline_ = 0;
+        const bool warn = flame_alarm_ || gas_alarm_ || gas_fault_ || buzzer_test_deadline_ != 0;
+        const bool pulse = warn && ((now / 250000) % 2 == 0);
+        if (buzzer_on_ != pulse && !WriteBuzzerLocked(pulse)) {
+            pump_demo_armed_ = false;
+            if (auto_pump_running_) DriveLocked(2, false);
+        }
+    }
+
     void CheckPumpTimeout() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (armed_ && on_[2] && pump_deadline_ != 0 &&
@@ -190,6 +341,7 @@ class SmartHomeController {
         if (door_deadline_ != 0 && esp_timer_get_time() >= door_deadline_) {
             if (StopDoorLocked(false)) ESP_LOGI(TAG, "Door PWM released");
         }
+        TickAlarmLocked(esp_timer_get_time());
     }
 
     // Only local, authenticated web setup can arm relay outputs.
@@ -222,6 +374,11 @@ class SmartHomeController {
         if (on && !network_available_) return std::unexpected(std::string("Mạng đang ngắt; không bật tải."));
         if (i == 2 && on && !timer_ok_) return std::unexpected(std::string(
             "Không thể bật bơm: bộ định thời an toàn chưa hoạt động."));
+        if (on && alarm_armed_ && (gas_alarm_ || gas_fault_))
+            return std::unexpected(std::string("Đang cảnh báo tín hiệu gas hoặc lỗi đọc; không bật tải."));
+        if (i == 2) pump_demo_armed_ = false;
+        if (i == 2 && auto_pump_running_ && on)
+            return std::unexpected(std::string("Bơm đang chạy chế độ thử tự động; đợi tự ngắt hoặc tắt bơm."));
         if (!DriveLocked(i, on)) return std::unexpected(std::string("Lỗi xuất tín hiệu GPIO."));
         return ReturnValue{std::string(name) + (on ? ": đã gửi tín hiệu BẬT" : ": đã gửi tín hiệu TẮT") +
             "; chưa có phản hồi vật lý." + ((i == 2 && on) ? " Bơm được đặt tự tắt sau khoảng 30 giây." : "")};
@@ -235,22 +392,23 @@ class SmartHomeController {
 
     std::string Status() {
         std::lock_guard<std::mutex> lock(mutex_);
-        int gas = -1;
-        if (adc_) {
-            int v = 0;
-            if (adc_oneshot_read(adc_, ADC_CHANNEL_0, &v) == ESP_OK) gas = v;
-        }
+        const int gas = ReadGasLocked();
         const int flame = flame_ok_ ? gpio_get_level(GPIO_NUM_2) : -1;
-        char out[560];
+        char out[920];
         snprintf(out, sizeof(out),
                  "{\"armed\":%s,\"relay_active_low\":%s,\"fan1\":%s,\"fan2\":%s,"
                  "\"pump\":%s,\"gas_raw\":%d,\"flame_do\":%d,\"pump_timer_ok\":%s,"
                  "\"sensor_calibrated\":false,\"physical_feedback\":false,"
-                 "\"door_armed\":%s,\"door_target\":\"%s\",\"door_pulsing\":%s,\"door_fault\":%s}",
+                 "\"door_armed\":%s,\"door_target\":\"%s\",\"door_pulsing\":%s,\"door_fault\":%s,"
+                 "\"alarm_armed\":%s,\"gas_threshold\":%d,\"gas_alarm\":%s,\"gas_fault\":%s,"
+                 "\"flame_active\":%d,\"flame_alarm\":%s,\"buzzer_on\":%s,\"buzzer_fault\":%s,"
+                 "\"pump_demo_armed\":%s,\"auto_pump_running\":%s}",
                  Bool(armed_), Bool(active_low_), Bool(on_[0]), Bool(on_[1]),
                  Bool(on_[2]), gas, flame, Bool(timer_ok_), Bool(door_armed_),
                  door_target_ < 0 ? "unknown" : door_target_ == 1 ? "open" : "closed",
-                 Bool(door_deadline_ != 0), Bool(door_fault_));
+                 Bool(door_deadline_ != 0), Bool(door_fault_), Bool(alarm_armed_),
+                 gas_threshold_, Bool(gas_alarm_), Bool(gas_fault_), flame_active_, Bool(flame_alarm_),
+                 Bool(buzzer_on_), Bool(buzzer_fault_), Bool(pump_demo_armed_), Bool(auto_pump_running_));
         return out;
     }
 
@@ -282,6 +440,8 @@ class SmartHomeController {
         mcp.AddTool("self.smarthome.status",
             "Đọc trạng thái lệnh relay, door_target (lệnh cuối cho servo, không phải vị trí thực), ADC thô MQ-2 (gas_raw 0..4095), mức DO cảm biến lửa "
             "(flame_do 0/1); -1 là lỗi đọc. MQ-2 chưa hiệu chuẩn, DO chưa xác định cực tính. "
+            "Các cờ gas_alarm, flame_alarm, gas_fault là tín hiệu mô hình theo ngưỡng/cực tính do người dùng chọn trên Web; "
+            "buzzer_on chỉ là lệnh GPIO, auto_pump_running là bơm thử nghiệm. "
             "Không suy ra ppm, có/không có gas/lửa hoặc an toàn môi trường chỉ từ các giá trị này.",
             PropertyList(), [this](const PropertyList&) -> ToolResult {
                 return ReturnValue{Status()};
@@ -346,7 +506,30 @@ class SmartHomeController {
                 ? Reply(r, "200 OK", "application/json", self.Status())
                 : Reply(r, "409 Conflict", "text/plain; charset=utf-8", "Không thể cấp quyền hoặc đã cấp quyền. Khởi động lại để đổi mức kích.");
         }
-        if (action == "door_arm") {
+        if (action == "alarm_config") {
+            char flame_arg[8]{}, gas_arg[12]{};
+            if (httpd_query_key_value(query, "flame", flame_arg, sizeof(flame_arg)) != ESP_OK ||
+                httpd_query_key_value(query, "gas", gas_arg, sizeof(gas_arg)) != ESP_OK)
+                return Reply(r, "400 Bad Request", "text/plain", "Missing alarm settings.");
+            int flame = -1, threshold = -1;
+            if (strcmp(flame_arg, "low") == 0) flame = 0;
+            else if (strcmp(flame_arg, "high") == 0) flame = 1;
+            else if (strcmp(flame_arg, "off") != 0)
+                return Reply(r, "400 Bad Request", "text/plain", "Invalid flame polarity.");
+            if (strcmp(gas_arg, "off") != 0) {
+                char* end = nullptr;
+                const long n = strtol(gas_arg, &end, 10);
+                if (end == gas_arg || *end != '\0' || n <= gas_hysteresis_ || n >= 4095)
+                    return Reply(r, "400 Bad Request", "text/plain", "Invalid gas threshold.");
+                threshold = static_cast<int>(n);
+            }
+            auto result = self.ConfigureAlarm(flame, threshold);
+            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+        } else if (action == "alarm_off" || action == "beep" || action == "pump_demo" || action == "pump_cancel") {
+            auto result = action == "alarm_off" ? self.DisableAlarm() : action == "beep" ? self.TestBuzzer() :
+                          action == "pump_demo" ? self.ArmPumpDemo() : self.CancelPumpDemo();
+            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+        } else if (action == "door_arm") {
             if (!self.ArmDoor()) return Reply(r, "409 Conflict", "text/plain; charset=utf-8",
                 "Không thể cấp quyền servo. Kiểm tra nguồn, mạng và trạng thái.");
         } else if (action == "door_disable") {
@@ -385,7 +568,7 @@ class SmartHomeController {
 :root{color-scheme:light dark;font:16px system-ui,sans-serif;--bg:#091a20;--surface:#142c34;--ink:#eefbf7;--muted:#a4c0c1;--green:#60e4ae}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:720px;padding:25px 18px 44px;margin:auto}h1{font-size:32px;margin:0 0 5px}h2{font-size:18px;margin:0 0 12px}p{margin:8px 0;color:var(--muted);line-height:1.5}section{background:var(--surface);padding:17px;border-radius:15px;margin-top:14px;border:1px solid #28434c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.grid section{margin-top:0}label{display:block}input,select,button{font:inherit;border-radius:10px;padding:10px 12px;border:1px solid #4c6970;color:var(--ink);background:#10242b}input[type=password]{width:100%;margin:8px 0}input[type=checkbox]{width:auto}button{cursor:pointer;background:#257757;font-weight:650}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#873b41}.state{font-size:23px;color:var(--green);font-weight:700;margin:8px 0 15px}.actions{display:flex;gap:8px;flex-wrap:wrap}.muted{font-size:13px;color:var(--muted)}#message{min-height:24px;color:#f4ca88}#access{color:var(--muted)}.off{color:#a4c0c1}
 </style></head><body><main>
-<h1>Andy Smart Home</h1><p>ESP32-S3 · Điều khiển nội bộ · SG90 PWM v2</p>
+<h1>Andy Smart Home</h1><p>ESP32-S3 · Andy Full · SG90 PWM v2 · Cảnh báo mô hình</p>
 <section><h2>Kết nối</h2><label for="key">Mã truy cập (Serial Monitor)</label>
 <input type="password" id="key" autocomplete="off" maxlength="32" placeholder="32 ký tự HEX"><button id="connect">Kết nối</button>
 <p id="access">Chưa xác thực</p><p class="muted">Chỉ dùng trên Wi-Fi tin cậy. Không chuyển tiếp cổng ra Internet.</p></section>
@@ -405,35 +588,61 @@ class SmartHomeController {
 <div class="actions"><button id="doorarm" disabled>Cấp quyền servo</button><button id="doordisable" class="danger" disabled>Ngắt quyền servo</button></div>
 <p id="dooraccess">Servo chưa cấp quyền.</p><div class="state" id="doorstate">—</div>
 <div class="actions"><button id="dooropen" disabled>Mở cửa</button><button id="doorclose" disabled>Đóng cửa</button></div></section>
+<section><h2>Cảnh báo mô hình · Còi GPIO11</h2>
+<p class="muted">Chỉ thử với tín hiệu giả lập. Không thay hệ báo cháy/gas đạt chuẩn. Dùng còi chủ động, driver mức HIGH và kéo xuống phần cứng.</p>
+<label for="flamecfg">Mức kích hoạt DO lửa (đã xác minh)</label><select id="flamecfg"><option value="off">Chưa thiết lập / tắt</option><option value="low">LOW (0)</option><option value="high">HIGH (1)</option></select>
+<p><label for="gascfg">Ngưỡng ADC thử MQ-2 (101–4094)</label><input id="gascfg" type="number" min="101" max="4094" step="1" placeholder="Bỏ trống = tắt"></p>
+<p class="muted">Giá trị ADC thô, không phải ppm. Nền phải hợp lệ và thấp hơn ngưỡng ít nhất 100. Nếu 4095, kiểm tra nguồn và chia áp trước.</p>
+<p><label><input type="checkbox" id="alarmverified"> Đã kiểm tra driver còi 3,3V, cảm biến và chỉ thử tín hiệu mô hình.</label></p>
+<div class="actions"><button id="alarmarm" disabled>Bật giám sát</button><button id="alarmoff" class="danger" disabled>Tắt giám sát</button><button id="beeptest" disabled>Thử còi 2 giây</button></div>
+<p id="alarmstatus">—</p><div class="state" id="alertstate">—</div>
+<h2>Bơm nước thử nghiệm theo tín hiệu lửa</h2>
+<p class="muted">Một lần chạy tối đa 5 giây trong khay nước mô hình, chỉ dùng tín hiệu giả lập, không có lửa/gas thật hoặc điện lưới. Không tự kích khi gas báo lỗi/cảnh báo. Tắt khi mất Wi-Fi hoặc tín hiệu hết.</p>
+<p><label><input type="checkbox" id="pumpverified"> Đã kiểm tra relay IN3, bơm DC có nước, người giám sát và nguồn tải an toàn.</label></p>
+<div class="actions"><button id="pumpdemo" disabled>Cho phép một lần thử</button><button id="pumpcancel" class="danger" disabled>Hủy thử bơm</button></div><p id="pumpdemostate">—</p></section>
 <section><h2>Cảm biến</h2><div class="grid">
 <div><p>MQ-2 · ADC thô</p><div class="state" id="gas">—</div></div>
 <div><p>Cảm biến lửa · mức DO</p><div class="state" id="flame">—</div></div></div>
 <p class="muted">Chưa hiệu chuẩn; không kết luận nồng độ gas, phát hiện lửa hay an toàn. Đây là mô hình học tập, không thay cho hệ báo cháy/báo gas đạt chuẩn.</p></section>
 <p role="status" id="message"></p></main>
 <script>
-const el=id=>document.getElementById(id);let key='',connected=false,armed=false,busy=false,doorArmed=false,doorPulsing=false,doorFault=false;
+const el=id=>document.getElementById(id);let key='',connected=false,armed=false,busy=false,doorArmed=false,doorPulsing=false,doorFault=false,alarmArmed=false,buzzerFault=false,pumpDemo=false,autoPump=false,gasConfigured=false,flameConfigured=false,gasBlocked=false;
 function controls(){el('arm').disabled=busy||!connected||armed||!el('verified').checked||!el('polarity').value;
 el('off').disabled=busy||!connected||!armed;document.querySelectorAll('[data-dev]').forEach(b=>b.disabled=busy||!connected||!armed);
 el('doorarm').disabled=busy||!connected||doorArmed||doorFault||!el('doorverified').checked;
 el('doordisable').disabled=busy||!connected||!doorArmed;
-el('dooropen').disabled=el('doorclose').disabled=busy||!connected||!doorArmed||doorPulsing||doorFault;}
+el('dooropen').disabled=el('doorclose').disabled=busy||!connected||!doorArmed||doorPulsing||doorFault;
+el('alarmarm').disabled=busy||!connected||alarmArmed||buzzerFault||!el('alarmverified').checked;
+el('alarmoff').disabled=busy||!connected||!alarmArmed;
+el('beeptest').disabled=busy||!connected||!alarmArmed||buzzerFault;
+el('pumpdemo').disabled=busy||!connected||!armed||!alarmArmed||!gasConfigured||!flameConfigured||gasBlocked||buzzerFault||pumpDemo||autoPump||!el('pumpverified').checked;
+el('pumpcancel').disabled=busy||!connected||(!pumpDemo&&!autoPump);}
 async function request(path,method='GET'){const r=await fetch(path,{method,headers:{'X-Andy-Key':key},cache:'no-store'});if(!r.ok)throw Error(await r.text());return r.json();}
-function show(s){connected=true;armed=s.armed;doorArmed=s.door_armed;doorPulsing=s.door_pulsing;doorFault=s.door_fault;el('access').textContent='Đã kết nối';el('relaystate').textContent=armed?'Đã cấp quyền · '+(s.relay_active_low?'LOW bật':'HIGH bật'):'Relay chưa cấp quyền.';
+function show(s){connected=true;armed=s.armed;doorArmed=s.door_armed;doorPulsing=s.door_pulsing;doorFault=s.door_fault;alarmArmed=s.alarm_armed;buzzerFault=s.buzzer_fault;pumpDemo=s.pump_demo_armed;autoPump=s.auto_pump_running;gasConfigured=s.gas_threshold>=0;flameConfigured=s.flame_active>=0;gasBlocked=s.gas_alarm||s.gas_fault;el('access').textContent='Đã kết nối';el('relaystate').textContent=armed?'Đã cấp quyền · '+(s.relay_active_low?'LOW bật':'HIGH bật'):'Relay chưa cấp quyền.';
 for(const n of ['fan1','fan2','pump']){el(n).textContent=!armed?'Chưa cấp quyền':s[n]?'BẬT':'TẮT';el(n).classList.toggle('off',!s[n]);}
 el('dooraccess').textContent=doorFault?'Lỗi servo · kiểm tra nguồn và reset':doorArmed?'Đã cấp quyền servo':'Servo chưa cấp quyền.';
 el('doorstate').textContent=(s.door_target==='open'?'Lệnh cuối: MỞ':s.door_target==='closed'?'Lệnh cuối: ĐÓNG':'Chưa có lệnh')+(doorPulsing?' · đang phát PWM':'');
+el('alarmstatus').textContent=(alarmArmed?'Đã bật giám sát · gas: '+(gasConfigured?'ADC ≥ '+s.gas_threshold:'tắt')+' · lửa: '+(flameConfigured?'DO '+s.flame_active:'tắt'):'Giám sát chưa bật')+(buzzerFault?' · lỗi GPIO còi':'');
+const alerts=[];if(s.gas_fault)alerts.push('MQ-2 lỗi / ngoài dải');if(s.gas_alarm)alerts.push('Tín hiệu gas vượt ngưỡng');if(s.flame_alarm)alerts.push('Tín hiệu DO lửa kích hoạt');
+el('alertstate').textContent=alerts.length?alerts.join(' · '):alarmArmed?'Chưa có tín hiệu cảnh báo':'Chưa thiết lập';if(s.buzzer_on)el('alertstate').textContent+=' · Còi đang phát';
+el('pumpdemostate').textContent=autoPump?'Đang bật bơm thử (≤ 5 giây)':pumpDemo?'Đã cho phép một lần thử':'Chưa cho phép / đã kết thúc';
 el('gas').textContent=s.gas_raw<0?'Chưa đọc':s.gas_raw+' / 4095';el('flame').textContent=s.flame_do<0?'Chưa đọc':s.flame_do?'HIGH (1)':'LOW (0)';controls();}
-function fail(e){connected=false;el('access').textContent='Mất kết nối / lỗi';el('message').textContent=e.message;for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess'])el(n).textContent='—';controls();}
+function fail(e){connected=false;el('access').textContent='Mất kết nối / lỗi';el('message').textContent=e.message;for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess','alarmstatus','alertstate','pumpdemostate'])el(n).textContent='—';controls();}
 async function refresh(){if(!key||busy)return;try{show(await request('/api/status'));}catch(e){fail(e);}}
 async function command(q){if(busy)return;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));el('message').textContent='Đã nhận kết quả.';}catch(e){const message=e.message;try{show(await request('/api/status'));el('message').textContent=message;}catch(statusError){fail(statusError);el('message').textContent=message+' · '+statusError.message;}}finally{busy=false;controls();}}
 el('connect').onclick=()=>{key=el('key').value.trim();el('message').textContent='';refresh();};
-el('verified').onchange=el('polarity').onchange=el('doorverified').onchange=controls;
+el('verified').onchange=el('polarity').onchange=el('doorverified').onchange=el('alarmverified').onchange=el('pumpverified').onchange=controls;
 el('arm').onclick=()=>command({op:'arm',state:el('polarity').value});
 el('off').onclick=()=>command({op:'off'});
 el('doorarm').onclick=()=>command({op:'door_arm'});
 el('doordisable').onclick=()=>command({op:'door_disable'});
 el('dooropen').onclick=()=>command({op:'door',state:'open'});
 el('doorclose').onclick=()=>command({op:'door',state:'closed'});
+el('alarmarm').onclick=()=>{const raw=el('gascfg').value.trim();if(raw&&(!/^\d+$/.test(raw)||Number(raw)<101||Number(raw)>4094)){el('message').textContent='Ngưỡng ADC không hợp lệ.';return;}command({op:'alarm_config',flame:el('flamecfg').value,gas:raw||'off'});};
+el('alarmoff').onclick=()=>command({op:'alarm_off'});
+el('beeptest').onclick=()=>command({op:'beep'});
+el('pumpdemo').onclick=()=>command({op:'pump_demo'});
+el('pumpcancel').onclick=()=>command({op:'pump_cancel'});
 document.querySelectorAll('[data-dev]').forEach(b=>b.onclick=()=>command({op:'set',device:b.dataset.dev,state:b.dataset.state}));
 setInterval(()=>{if(connected)refresh();},2000);
 </script></body></html>)HTML";
@@ -446,6 +655,14 @@ public:
         relay_pins_ok_ = gpio_config(&relays) == ESP_OK;
 
         ESP_LOGI(TAG, "Andy Smart Home SG90 PWM v2 (GPIO12)");
+        gpio_config_t buzzer{};
+        buzzer.pin_bit_mask = 1ULL << buzzer_pin_;
+        buzzer.mode = GPIO_MODE_INPUT;
+        buzzer.pull_down_en = GPIO_PULLDOWN_ENABLE;
+        buzzer_pin_ok_ = gpio_config(&buzzer) == ESP_OK &&
+            gpio_set_level(buzzer_pin_, 0) == ESP_OK &&
+            gpio_set_direction(buzzer_pin_, GPIO_MODE_OUTPUT) == ESP_OK;
+        if (!buzzer_pin_ok_) ESP_LOGE(TAG, "Buzzer GPIO11 config failed");
         gpio_config_t door{};
         door.pin_bit_mask = 1ULL << door_pin_;
         door.mode = GPIO_MODE_INPUT;
@@ -535,6 +752,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             network_available_ = false;
+            pump_demo_armed_ = false;
             if (armed_) AllOffLocked();
             StopDoorLocked(true);
         }
