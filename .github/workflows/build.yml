@@ -1,98 +1,50 @@
-
-name: Build Boards
+name: Build Andy Smart Home
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - andy-smarthome
 
 permissions:
   contents: read
 
+concurrency:
+  group: andy-smarthome-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  prepare:
-    name: Select ESP32-S3 board
-    runs-on: ubuntu-latest
-    container:
-      image: espressif/idf:release-v6.1
-
-    outputs:
-      variants: ${{ steps.select.outputs.variants }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - id: select
-        name: Select bread compact board
-        shell: bash
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-          git ls-files > "$RUNNER_TEMP/changed-files.txt"
-
-          python scripts/build.py --select-changed \
-            < "$RUNNER_TEMP/changed-files.txt" \
-            > "$RUNNER_TEMP/all-variants.json"
-
-          python - <<'PY'
-          import json
-          import os
-
-          path = os.path.join(os.environ["RUNNER_TEMP"], "all-variants.json")
-
-          with open(path) as f:
-              variants = json.load(f)
-
-          selected = [
-              v for v in variants
-              if v.get("board") == "bread-compact-wifi"
-              and v.get("full_name") == "bread-compact-wifi-128x64"
-          ]
-
-          if not selected:
-              print("Available bread-compact-wifi variants:")
-              for v in variants:
-                  if v.get("board") == "bread-compact-wifi":
-                      print(v)
-              raise SystemExit("Target variant not found")
-
-          print(json.dumps(selected, indent=2))
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("variants=" + json.dumps(selected) + "\n")
-          PY
-
   build:
-    name: Build ${{ matrix.full_name }}
-    needs: prepare
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.prepare.outputs.variants) }}
-
+    name: Build ESP32-S3 128x64 Vietnamese Hi Andy
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     container:
       image: espressif/idf:release-v6.1
-
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
       - name: Build firmware
         shell: bash
-        env:
-          BOARD: ${{ matrix.board }}
-          VARIANT: ${{ matrix.name }}
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py "$BOARD" --name "$VARIANT"
-
-      - name: Upload firmware
+          python scripts/build.py bread-compact-wifi --name bread-compact-wifi-128x64 \
+            --language vi-VN --wake-word wn9_hiandy_tts2 --wake-word-display-name "Hi Andy"
+      - name: Verify firmware config
+        shell: bash
+        run: |
+          grep -q '^CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y$' sdkconfig
+          grep -q '^CONFIG_SPIRAM_MODE_OCT=y$' sdkconfig
+          grep -q '^CONFIG_OLED_SSD1306_128X64=y$' sdkconfig
+          grep -q '^CONFIG_LANGUAGE_VI_VN=y$' sdkconfig
+          grep -q '^CONFIG_USE_AFE_WAKE_WORD=y$' sdkconfig
+          grep -q '^CONFIG_SR_WN_WN9_HIANDY_TTS2=y$' sdkconfig
+          test -s build/merged-binary.bin
+      - name: Upload firmware and config
         uses: actions/upload-artifact@v7
         with:
-          name: xiaozhi-esp32s3-smarthome
-          path: build/merged-binary.bin
+          name: andy-smarthome-esp32s3-128x64
+          path: |
+            build/merged-binary.bin
+            sdkconfig
+            ANDY_SMARTHOME.md
           if-no-files-found: error
