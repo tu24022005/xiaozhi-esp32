@@ -112,6 +112,10 @@ private:
             }
             app.ToggleChatState();
         });
+        boot_button_.OnLongPress([this]() {
+            if (!smart_home_.RequestWifiSetup())
+                ESP_LOGW(TAG, "Could not enter WiFi config safely");
+        });
         touch_button_.OnPressDown([this]() {
             Application::GetInstance().StartListening();
         });
@@ -152,6 +156,7 @@ private:
 
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
+        smart_home_.SetWifiSetupCallback([this]() { EnterWifiConfigMode(); });
         smart_home_.Init();
     }
 
