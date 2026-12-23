@@ -6,7 +6,9 @@
 #include "button.h"
 #include "config.h"
 #include "mcp_server.h"
-#include "lamp_controller.h"
+#include "smart_home.h"
+#include <wifi_manager.h>
+#include <utility>
 #include "led/single_led.h"
 #include "assets/lang_config.h"
 
@@ -31,6 +33,7 @@ private:
     Button touch_button_;
     Button volume_up_button_;
     Button volume_down_button_;
+    SmartHomeController smart_home_;
 
     void InitializeDisplayI2c() {
         i2c_master_bus_config_t bus_config = {
@@ -149,7 +152,7 @@ private:
 
     // 物联网初始化，逐步迁移到 MCP 协议
     void InitializeTools() {
-        static LampController lamp(LAMP_GPIO);
+        smart_home_.Init();
     }
 
 public:
@@ -162,6 +165,19 @@ public:
         InitializeSsd1306Display();
         InitializeButtons();
         InitializeTools();
+    }
+
+    void SetNetworkEventCallback(NetworkEventCallback callback) override {
+        WifiBoard::SetNetworkEventCallback([this, callback = std::move(callback)](
+                NetworkEvent event, const std::string& data) {
+            if (event == NetworkEvent::Disconnected || event == NetworkEvent::WifiConfigModeEnter) {
+                smart_home_.NetworkLost();
+            }
+            if (callback) callback(event, data);
+            if (event == NetworkEvent::Connected) {
+                smart_home_.StartWeb(WifiManager::GetInstance().GetIpAddress());
+            }
+        });
     }
 
     virtual Led* GetLed() override {
