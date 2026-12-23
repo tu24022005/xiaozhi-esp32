@@ -15,6 +15,7 @@
 #include <esp_adc/adc_oneshot.h>
 #include <esp_http_server.h>
 #include <esp_log.h>
+#include <esp_err.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 
@@ -82,12 +83,26 @@ class SmartHomeController {
         return ok;
     }
 
+    // This channel is owned exclusively by SmartHomeController. The mutex
+    // serializes all writes from MCP, HTTP and esp_timer, so no fade service is needed.
+    esp_err_t WriteDoorDutyLocked(uint32_t duty) {
+        esp_err_t err = ledc_set_duty(door_mode_, door_channel_, duty);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Door ledc_set_duty(%lu): %s", static_cast<unsigned long>(duty), esp_err_to_name(err));
+            return err;
+        }
+        err = ledc_update_duty(door_mode_, door_channel_);
+        if (err != ESP_OK)
+            ESP_LOGE(TAG, "Door ledc_update_duty: %s", esp_err_to_name(err));
+        return err;
+    }
+
     // Called with mutex_ held; stopping PWM does not confirm the physical position.
     bool StopDoorLocked(bool disarm) {
         if (disarm) door_armed_ = false;
         if (door_deadline_ == 0) return !door_fault_;
         if (disarm) door_target_ = -1;
-        bool ok = ledc_set_duty_and_update(door_mode_, door_channel_, 0, 0) == ESP_OK;
+        bool ok = WriteDoorDutyLocked(0) == ESP_OK;
         if (!ok) {
             ledc_stop(door_mode_, door_channel_, 0);
             door_fault_ = true;
@@ -109,7 +124,11 @@ class SmartHomeController {
             t.timer_num = door_timer_;
             t.freq_hz = 50;
             t.clk_cfg = LEDC_AUTO_CLK;
-            if (ledc_timer_config(&t) != ESP_OK) return false;
+            esp_err_t err = ledc_timer_config(&t);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Door ledc_timer_config: %s", esp_err_to_name(err));
+                return false;
+            }
             ledc_channel_config_t c{};
             c.gpio_num = door_pin_;
             c.speed_mode = door_mode_;
@@ -118,11 +137,20 @@ class SmartHomeController {
             c.timer_sel = door_timer_;
             c.duty = 0;
             c.hpoint = 0;
-            if (ledc_channel_config(&c) != ESP_OK) {
+            err = ledc_channel_config(&c);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Door ledc_channel_config: %s", esp_err_to_name(err));
                 door_fault_ = true;
                 return false;
             }
             door_pwm_ready_ = true;
+            if (WriteDoorDutyLocked(0) != ESP_OK) {
+                ledc_stop(door_mode_, door_channel_, 0);
+                door_fault_ = true;
+                return false;
+            }
+            ESP_LOGI(TAG, "Door PWM v2 initialized, GPIO12 @ %lu Hz",
+                     static_cast<unsigned long>(ledc_get_freq(door_mode_, door_timer_)));
         }
         door_target_ = -1;
         door_armed_ = true;
@@ -138,7 +166,7 @@ class SmartHomeController {
             return std::unexpected(std::string("Servo đang nhận xung; hãy đợi rồi thử lại."));
         const uint32_t pulse = open ? door_open_us_ : door_closed_us_;
         const uint32_t duty = (pulse * (1UL << 14) + 10000) / 20000;
-        if (ledc_set_duty_and_update(door_mode_, door_channel_, duty, 0) != ESP_OK) {
+        if (WriteDoorDutyLocked(duty) != ESP_OK) {
             ledc_stop(door_mode_, door_channel_, 0);
             door_fault_ = true;
             door_armed_ = false;
@@ -357,7 +385,7 @@ class SmartHomeController {
 :root{color-scheme:light dark;font:16px system-ui,sans-serif;--bg:#091a20;--surface:#142c34;--ink:#eefbf7;--muted:#a4c0c1;--green:#60e4ae}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:720px;padding:25px 18px 44px;margin:auto}h1{font-size:32px;margin:0 0 5px}h2{font-size:18px;margin:0 0 12px}p{margin:8px 0;color:var(--muted);line-height:1.5}section{background:var(--surface);padding:17px;border-radius:15px;margin-top:14px;border:1px solid #28434c}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.grid section{margin-top:0}label{display:block}input,select,button{font:inherit;border-radius:10px;padding:10px 12px;border:1px solid #4c6970;color:var(--ink);background:#10242b}input[type=password]{width:100%;margin:8px 0}input[type=checkbox]{width:auto}button{cursor:pointer;background:#257757;font-weight:650}button:disabled{opacity:.4;cursor:not-allowed}.danger{background:#873b41}.state{font-size:23px;color:var(--green);font-weight:700;margin:8px 0 15px}.actions{display:flex;gap:8px;flex-wrap:wrap}.muted{font-size:13px;color:var(--muted)}#message{min-height:24px;color:#f4ca88}#access{color:var(--muted)}.off{color:#a4c0c1}
 </style></head><body><main>
-<h1>Andy Smart Home</h1><p>ESP32-S3 · Điều khiển nội bộ</p>
+<h1>Andy Smart Home</h1><p>ESP32-S3 · Điều khiển nội bộ · SG90 PWM v2</p>
 <section><h2>Kết nối</h2><label for="key">Mã truy cập (Serial Monitor)</label>
 <input type="password" id="key" autocomplete="off" maxlength="32" placeholder="32 ký tự HEX"><button id="connect">Kết nối</button>
 <p id="access">Chưa xác thực</p><p class="muted">Chỉ dùng trên Wi-Fi tin cậy. Không chuyển tiếp cổng ra Internet.</p></section>
@@ -397,7 +425,7 @@ el('doorstate').textContent=(s.door_target==='open'?'Lệnh cuối: MỞ':s.door
 el('gas').textContent=s.gas_raw<0?'Chưa đọc':s.gas_raw+' / 4095';el('flame').textContent=s.flame_do<0?'Chưa đọc':s.flame_do?'HIGH (1)':'LOW (0)';controls();}
 function fail(e){connected=false;el('access').textContent='Mất kết nối / lỗi';el('message').textContent=e.message;for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess'])el(n).textContent='—';controls();}
 async function refresh(){if(!key||busy)return;try{show(await request('/api/status'));}catch(e){fail(e);}}
-async function command(q){if(busy)return;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));el('message').textContent='Đã nhận kết quả.';}catch(e){fail(e);}finally{busy=false;controls();}}
+async function command(q){if(busy)return;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));el('message').textContent='Đã nhận kết quả.';}catch(e){const message=e.message;try{show(await request('/api/status'));el('message').textContent=message;}catch(statusError){fail(statusError);el('message').textContent=message+' · '+statusError.message;}}finally{busy=false;controls();}}
 el('connect').onclick=()=>{key=el('key').value.trim();el('message').textContent='';refresh();};
 el('verified').onchange=el('polarity').onchange=el('doorverified').onchange=controls;
 el('arm').onclick=()=>command({op:'arm',state:el('polarity').value});
@@ -417,11 +445,14 @@ public:
         relays.mode = GPIO_MODE_INPUT;
         relay_pins_ok_ = gpio_config(&relays) == ESP_OK;
 
+        ESP_LOGI(TAG, "Andy Smart Home SG90 PWM v2 (GPIO12)");
         gpio_config_t door{};
         door.pin_bit_mask = 1ULL << door_pin_;
         door.mode = GPIO_MODE_INPUT;
         door.pull_down_en = GPIO_PULLDOWN_ENABLE;
-        door_pin_ok_ = gpio_config(&door) == ESP_OK;
+        const esp_err_t door_gpio_err = gpio_config(&door);
+        door_pin_ok_ = door_gpio_err == ESP_OK;
+        if (!door_pin_ok_) ESP_LOGE(TAG, "Door GPIO12 config: %s", esp_err_to_name(door_gpio_err));
 
         gpio_config_t flame{};
         flame.pin_bit_mask = 1ULL << 2;
