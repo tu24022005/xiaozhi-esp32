@@ -13,6 +13,7 @@ Giữ các GPIO mic 4/5/6, ampli 7/15/16, OLED 41/42. Các GPIO trong bảng sau
 | IN3 relay: bơm | 10 |
 | IN4 relay | bỏ trống |
 | SG90 tín hiệu | 12 (nguồn ngoài 5V, GND chung) |
+| Còi chủ động qua driver HIGH | 11 |
 | MQ-2 AO | 1 (qua mạch chia áp khi cấp 5V) |
 | Cảm biến lửa DO | 2 (đầu ra chỉ 3,3V) |
 
@@ -22,7 +23,7 @@ MQ-2 chạy 5V đúng thông số module thông dụng; nếu AO tối đa 5V, c
 
 ## Build / nạp
 
-Workflow **Build Andy Smart Home** chỉ chạy đúng biến thể OLED 128×64 khi push nhánh andy-smarthome-servo; có thể chạy thủ công trên nhánh này. ESP-IDF 6.1, flash 16MB, PSRAM Octal, vi-VN, wn9_hiandy_tts2. Tải artifact ZIP nếu tất cả bước thành công. Giữ firmware Builder gốc để khôi phục. Chỉ sử dụng merged-binary.bin với công cụ nạp phù hợp cho binary gộp tại địa chỉ 0x0. Nạp có thể thay đổi dữ liệu Wi-Fi/cấu hình, cần cấu hình lại. Không flash nếu chưa kiểm tra bo, pin và đã ngắt tải. 
+Workflow **Build Andy Smart Home Full** chỉ chạy đúng biến thể OLED 128×64 khi push nhánh andy-smarthome-full; có thể chạy thủ công trên nhánh này. ESP-IDF 6.1, flash 16MB, PSRAM Octal, vi-VN, wn9_hiandy_tts2. Tải artifact ZIP nếu tất cả bước thành công. Giữ firmware Builder gốc để khôi phục. Chỉ sử dụng merged-binary.bin với công cụ nạp phù hợp cho binary gộp tại địa chỉ 0x0. Nạp có thể thay đổi dữ liệu Wi-Fi/cấu hình, cần cấu hình lại. Không flash nếu chưa kiểm tra bo, pin và đã ngắt tải. 
 
 ## Web
 
@@ -43,3 +44,18 @@ Workflow **Build Andy Smart Home** chỉ chạy đúng biến thể OLED 128×64
 ## SG90 cửa mô hình
 
 Dây vàng/cam tín hiệu vào GPIO12, dây đỏ vào nguồn ngoài 5V phù hợp đủ dòng cho servo (không cấp qua 3V3 ESP32); dây nâu vào GND chung. Không tự ý nối chung hai đường 5V của các nguồn. Tắt nguồn trước khi đấu. Kiểm tra tương thích tín hiệu 3,3V của servo, nếu không thì dùng bộ đệm logic thích hợp. Chỉ cho mô hình cửa nhẹ, không dùng khóa/cửa thật. Thử không gắn tay truyền động trước. Khi đã kiểm tra, trên web tích ô xác nhận và bấm Cấp quyền servo; riêng biệt với quyền relay. Không phát xung đến khi có lệnh rõ ràng. Mở/đóng bằng web hoặc giọng nói "Hi Andy, mở cửa" / "Hi Andy, đóng cửa". PWM LEDC 50 Hz, 1,0 ms đóng và 1,5 ms mở (vị trí thử bảo thủ; không phải góc tuyệt đối; chỉnh cơ khí sau khi test). Tự ngắt PWM sau khoảng 1,2–1,45 s để không giữ lực; không có phản hồi vị trí. Ngắt Wi-Fi sẽ ngắt PWM và khóa quyền servo; không tự di chuyển. Nút Ngắt quyền servo dừng phát PWM khi đang chạy. Không tự điều khiển servo theo gas/lửa. Không chạm vào cơ cấu quay; ngắt nguồn nếu kẹt/rung/nóng. Khởi động lại có thể phát sinh chuyển động ngoài dự kiến từ phần cứng servo; không có fail-safe phần cứng.
+
+## Bản Andy Full: còi và bơm thử nghiệm
+
+- IN3 của relay nối GPIO10. Tiếp điểm COM/NO chỉ dùng với bơm DC điện áp thấp đúng định mức và nguồn đủ dòng; không đấu 220V, không đưa dòng tải qua ESP32. Khi ngắt hoàn toàn nguồn, nối dương nguồn bơm qua COM3, NO3 tới dương bơm; âm bơm tới âm nguồn bơm. Dùng bảo vệ xung ngược phù hợp loại bơm DC. Bơm ngập nước theo yêu cầu của hãng và khay thử cách ly các mạch điện.
+- GPIO11 là tín hiệu điều khiển còi chủ động (active buzzer) qua driver/transistor/mạch tương thích 3,3V logic kích HIGH. Cần điện trở kéo về GND để tắt trong lúc reset; nguồn còi đúng điện áp/dòng ghi trên linh kiện, GND chung. Không cấp còi chưa rõ dòng trực tiếp từ GPIO. Nếu là còi thụ động cần mạch/PWM khác; bản này chọn còi chủ động. 
+- MQ-2 đang có thể đọc 4095 (max ADC 12 bit), không kết luận gas. Cần cấp nguồn đúng chuẩn module và đo/chia áp an toàn trước khi sử dụng; với AO tối đa 5 V dùng 10k/10k để điểm giữa tối đa 2,5 V rồi đo bằng đồng hồ trước khi cắm GPIO1. Không chuyển VCC lên 5V trong khi AO nối thẳng ESP32. Số đọc raw vẫn không phải ppm, không hiệu chuẩn. Cảm biến lửa DO phải 3,3V và xác minh mức kích hoạt. Không dùng gas thật, ngọn lửa thật hoặc nguồn nhiệt để kiểm tra.
+- Mỗi lần khởi động, quyền relay, servo, còi và bơm thử nghiệm đều chưa cấp. Trong web, mục Cảnh báo mô hình: chọn cực tính DO lửa đối lập mức nghỉ, chọn ngưỡng ADC thử chỉ sau khi giá trị nền ổn định hợp lệ (101–4094, nền thấp hơn ngưỡng ít nhất 100), hoặc tắt từng sensor. Tích xác nhận phần cứng đã kiểm tra. Bật giám sát; thử còi hai giây. Còi phát nhịp khi DO lửa đã kích, ADC vượt ngưỡng hoặc lỗi ADC khi giám sát gas đã bật. Lọc ba mẫu 250ms; có hysteresis gas 100 mức. Còi tiếp tục giám sát tại chỗ khi mất Wi-Fi, nhưng không phải thiết bị an toàn.
+- Bơm thử nghiệm: cả relay, còi, hai sensor phải được cấu hình và nền gas hợp lệ, flame chưa kích. Chỉ thử trong khay nước DC, không có lửa thật hoặc gas thật; cho phép một lần thử trên web, đưa tín hiệu DO mô phỏng bằng nguồn logic 3,3V phù hợp (ngắt DO sensor trước khi nối tín hiệu giả; không chập hai đầu ra). Khi DO kích ổn định, bơm chạy tối đa 5 giây, tự hủy quyền thử và không tự khởi động lại. Ngắt sớm nếu mất Wi-Fi, DO hết kích, gas vượt ngưỡng hay lỗi sensor/còi. Nút Hủy thử bơm hoặc Tắt tất cả tải hủy chế độ tự động; chế độ thủ công vẫn giới hạn 30 giây. Không được tự dùng nước dập cháy điện, dầu/mỡ hoặc gas; đây không phải hệ báo cháy/chữa cháy thật. Không để vận hành không người giám sát.
+- Trạng thái được lấy từ lệnh GPIO, không có phản hồi vật lý. Code không thay thế thiết bị bảo vệ, công tắc cắt nguồn, cảm biến hay hệ thống được chứng nhận.
+
+## Android và Windows
+
+- Máy tính Windows: mở Edge/Chrome đến http://IP_ESP32:8080 trên cùng mạng. Có thể tạo shortcut đến trang này.
+- Điện thoại Android 6.0 trở lên: sideload APK Andy_SmartHome_Android.apk (bản thử ký riêng, không phải Google Play; bản sau có thể cần gỡ bản trước nếu khóa ký thay đổi). Chỉ cấp quyền cài cho ứng dụng quản lý file tin cậy trong lúc cài. APK bọc giao diện ESP32 bằng WebView, không nhúng IP cố định hoặc mã truy cập. Nhập IPv4 riêng của ESP32 (10.x, 172.16–31.x hoặc 192.168.x), port 8080 tự thêm; sau đó nhập mã Serial Monitor. Chỉ dùng Wi-Fi nội bộ tin cậy, HTTP không mã hóa, không mở port Internet. Mã đổi mỗi boot. App không có dịch vụ cloud mới, không có cảnh báo nền/notification khi đóng app; còi vật lý do ESP32 điều khiển. Giọng nói vẫn gọi Hi Andy trên ESP32. Không phải APK dành cho Windows hay iOS.
+- Source Android trong apps/andy-android; workflow có hai job build firmware và APK ký thử, kiểm tra APK bằng apksigner. Giữ cấu hình v2 SG90 và Wi-Fi như cũ. 
