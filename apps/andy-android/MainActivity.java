@@ -39,21 +39,22 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
-    private final int BG=Color.rgb(9,26,32), SURFACE=Color.rgb(20,44,52),
-        INK=Color.rgb(238,251,247), MUTED=Color.rgb(164,192,193), GREEN=Color.rgb(37,119,87);
+    private final int BG=Color.rgb(9,19,31), SURFACE=Color.rgb(20,35,53),
+        INK=Color.rgb(244,247,253), MUTED=Color.rgb(161,178,198), GREEN=Color.rgb(28,109,117);
     private WebView web;
     private EditText address;
     private TextView status;
     private volatile String host="";
     private static final int SPEECH_REQUEST=410;
-    private String voiceHost="";
+    private String voiceHost="", voiceId="", voiceToken="";
+    private LinearLayout networkPanel;
     private Button voiceButton;
     private final Handler handler=new Handler(Looper.getMainLooper());
     private NsdManager nsd;
     private NsdManager.DiscoveryListener discovery;
     private int sequence=0;
     private boolean resolving=false;
-    private String deviceId="", sessionToken="";
+    private volatile String deviceId="", sessionToken="";
     private static final String SERVICE="_andyhome._tcp.";
     private static final String KEY_ALIAS="AndyPairV2";
     private boolean destroyed=false;
@@ -116,17 +117,29 @@ public class MainActivity extends Activity {
         status.setText("Đã quên mã ghép nối trên app.");
     }
     private JSONObject probe(String ip,String path,String token) throws Exception{
+        return requestJson(ip,path,token,false);
+    }
+    private JSONObject requestJson(String ip,String path,String token,boolean post) throws Exception{
         if(!privateIp(ip))throw new java.io.IOException("IP");
         HttpURLConnection c=(HttpURLConnection)new URL("http://"+ip+":8080"+path).openConnection();
         c.setConnectTimeout(2000);c.setReadTimeout(2500);c.setInstanceFollowRedirects(false);
         c.setRequestProperty("Cache-Control","no-store");
         if(!token.isEmpty())c.setRequestProperty("X-Andy-Key",token);
         try{
-            if(c.getResponseCode()!=200)throw new java.io.IOException("HTTP "+c.getResponseCode());
+            if(post){c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(0);c.getOutputStream().close();}
+            int code=c.getResponseCode();
+            if(code!=200){
+                String message="HTTP "+code;
+                if(post&&c.getErrorStream()!=null)try(InputStream in=c.getErrorStream()){
+                    byte[] err=new byte[512];int n=in.read(err);
+                    if(n>0)message=new String(err,0,n,StandardCharsets.UTF_8);
+                }
+                throw new java.io.IOException(message);
+            }
             ByteArrayOutputStream buf=new ByteArrayOutputStream();
             try(InputStream in=c.getInputStream()){
                 byte[] block=new byte[256];int n;
-                while((n=in.read(block))!=-1){if(buf.size()+n>2048)throw new java.io.IOException("Response");buf.write(block,0,n);}
+                while((n=in.read(block))!=-1){if(buf.size()+n>8192)throw new java.io.IOException("Response");buf.write(block,0,n);}
             }
             return new JSONObject(new String(buf.toByteArray(),StandardCharsets.UTF_8));
         }finally{c.disconnect();}
@@ -199,7 +212,7 @@ public class MainActivity extends Activity {
                 }});
             }catch(Exception e){runOnUiThread(new Runnable(){public void run(){
                 if(destroyed||seq!=sequence)return;
-                if(fallbackScan)startDiscovery();else status.setText("Không xác nhận được firmware V2 ở IP này. Kiểm tra mạng hoặc Tìm Andy.");
+                if(fallbackScan)startDiscovery();else status.setText("Không xác nhận được firmware Andy ở IP này. Kiểm tra mạng hoặc Tìm Andy.");
             }});}
         }}).start();
     }
@@ -214,7 +227,7 @@ public class MainActivity extends Activity {
     private void loginWeb(){
         if(!validToken(sessionToken)||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl())))return;
         String js="(function(){if(typeof connected==='undefined')return;var k=document.getElementById('key');if(k){k.value="+
-            JSONObject.quote(sessionToken)+";document.getElementById('connect').click();}})()";
+            JSONObject.quote(sessionToken)+";var r=document.getElementById('remember');if(r)r.checked=false;document.getElementById('connect').click();}})()";
         web.evaluateJavascript(js,null);
     }
     private void pairDialog(){
@@ -239,7 +252,7 @@ public class MainActivity extends Activity {
                                 sessionToken=token;
                                 try{saveToken(id,token);status.setText("Đã ghép nối. Lần sau app tự kết nối.");}
                                 catch(Exception e){status.setText("Đã xác thực, nhưng không lưu được mã an toàn.");}
-                                loginWeb();
+                                loginWeb();networkPanel.setVisibility(View.GONE);
                             }});
                         }catch(Exception e){runOnUiThread(new Runnable(){public void run(){if(!destroyed)status.setText("Mã chưa đúng hoặc ESP32 mất kết nối. Thử lại.");}});}
                     }}).start();
@@ -297,9 +310,14 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout top=new LinearLayout(this);top.setOrientation(LinearLayout.VERTICAL);
-        top.setPadding(dp(16),dp(12),dp(16),dp(10));top.setBackgroundColor(SURFACE);
-        TextView title=text("Andy Smart Home",23,INK);title.setTypeface(null,android.graphics.Typeface.BOLD);top.addView(title);
-        top.addView(text("ESP32-S3 · V2 · Đồng bộ nội bộ",13,MUTED));
+        top.setPadding(dp(12),dp(4),dp(12),dp(4));top.setBackgroundColor(SURFACE);
+        LinearLayout header=new LinearLayout(this);header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title=text("Andy Home",18,INK);title.setTypeface(null,android.graphics.Typeface.BOLD);
+        header.addView(title,new LinearLayout.LayoutParams(0,dp(40),1));
+        Button network=button("Kết nối ⚙");header.addView(network,new LinearLayout.LayoutParams(-2,dp(42)));
+        top.addView(header);
+        networkPanel=new LinearLayout(this);networkPanel.setOrientation(LinearLayout.VERTICAL);
+        network.setOnClickListener(v->networkPanel.setVisibility(networkPanel.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         address=new EditText(this);address.setSingleLine(true);address.setTextSize(15);address.setTextColor(INK);
         address.setHintTextColor(MUTED);address.setHint("IP ESP32");
@@ -317,7 +335,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v){
                 if(!host.isEmpty()){status.setText("Đang tải lại…");web.loadUrl("http://"+host+":8080/");}
             }
-        });row.addView(reload,new LinearLayout.LayoutParams(dp(54),dp(48)));top.addView(row);
+        });row.addView(reload,new LinearLayout.LayoutParams(dp(54),dp(48)));networkPanel.addView(row);
         status=text("Điện thoại và ESP32 cần cùng mạng Wi-Fi tin cậy.",13,MUTED);top.addView(status);
         voiceButton=button("🎙  Ra lệnh bằng giọng nói");
         voiceButton.setOnClickListener(new View.OnClickListener(){
@@ -336,11 +354,12 @@ public class MainActivity extends Activity {
         actions.addView(find,new LinearLayout.LayoutParams(0,dp(48),1));
         actions.addView(pair,new LinearLayout.LayoutParams(0,dp(48),1));
         actions.addView(wifi,new LinearLayout.LayoutParams(0,dp(48),1));
-        top.addView(actions);
+        networkPanel.addView(actions);top.addView(networkPanel);
+        if(validId(pairedId()))networkPanel.setVisibility(View.GONE);
         page.addView(top,new LinearLayout.LayoutParams(-1,-2));
         web=new WebView(this);web.setBackgroundColor(BG);
         WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(false);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);
+        settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);settings.setSupportMultipleWindows(false);
@@ -358,12 +377,12 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView view,String url){
                 if(allowed(Uri.parse(url))&&!status.getText().toString().startsWith("Lỗi")){
-                    if(validToken(sessionToken)){loginWeb();status.setText("Đang đăng nhập bằng mã đã ghép nối. Xem trạng thái web.");}
-                    else status.setText("Bấm Ghép nối và nhập mã từ Serial Monitor một lần.");
+                    if(validToken(sessionToken)){loginWeb();status.setText("Đã lưu mã · kiểm tra trạng thái trong dashboard.");networkPanel.setVisibility(View.GONE);}
+                    else {status.setText("Bấm Ghép nối và nhập mã từ Serial Monitor một lần.");networkPanel.setVisibility(View.VISIBLE);}
                 }
             }
             @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError error){
-                if(request.isForMainFrame())status.setText("Lỗi kết nối. Kiểm tra IP, Wi-Fi và ESP32 đang chạy.");
+                if(request.isForMainFrame()){status.setText("Lỗi kết nối. Kiểm tra IP, Wi-Fi và ESP32 đang chạy.");networkPanel.setVisibility(View.VISIBLE);}
             }
         });
         page.addView(web,new LinearLayout.LayoutParams(-1,0,1));
@@ -372,10 +391,10 @@ public class MainActivity extends Activity {
         if(validId(pairedId())&&privateIp(last))probeCandidate(last,pairedId(),false,true);else startDiscovery();
     }
     private void startVoice(){
-        if(web==null||host.isEmpty()||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
+        if(web==null||host.isEmpty()||!validToken(sessionToken)||!validId(deviceId)||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
             status.setText("Kết nối IP ESP32 và nhập mã truy cập trên web trước.");return;
         }
-        voiceHost=host;
+        voiceHost=host;voiceToken=sessionToken;voiceId=deviceId;
         Intent intent=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"vi-VN");
@@ -390,47 +409,58 @@ public class MainActivity extends Activity {
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(request!=SPEECH_REQUEST)return;
-        final String expectedHost=voiceHost;voiceHost="";
+        final String expectedHost=voiceHost, expectedId=voiceId, expectedToken=voiceToken;
+        voiceHost="";voiceId="";voiceToken="";
         if(result!=RESULT_OK||data==null){status.setText("Đã hủy hoặc chưa nhận được giọng nói.");return;}
-        if(expectedHost.isEmpty()||!expectedHost.equals(host)){
+        if(expectedHost.isEmpty()||!expectedHost.equals(host)||!expectedId.equals(deviceId)||!expectedToken.equals(sessionToken)){
             status.setText("Kết nối đã thay đổi. Hãy ra lệnh lại.");return;
         }
         ArrayList<String> phrases=data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-        if(phrases==null||phrases.isEmpty()||phrases.get(0)==null){
-            status.setText("Chưa nghe rõ. Bấm micro và thử lại.");return;
+        if(phrases==null||phrases.isEmpty()||phrases.get(0)==null){status.setText("Chưa nghe rõ. Thử lại.");return;}
+        final VoiceCommands.Cmd cmd=VoiceCommands.parse(phrases.get(0));
+        float[] confidence=data.getFloatArrayExtra(RecognizerIntent.EXTRA_CONFIDENCE_SCORES);
+        if(cmd==null||(confidence!=null&&confidence.length>0&&confidence[0]>=0&&confidence[0]<0.4f)){
+            status.setText("Chưa nhận rõ lệnh: "+phrases.get(0));return;
         }
-        final String phrase=phrases.get(0);
-        final VoiceCommands.Cmd cmd=VoiceCommands.parse(phrase);
-        if(cmd==null){
-            status.setText("Chưa hiểu: "+phrase);
-            new AlertDialog.Builder(this).setTitle("Chưa nhận ra lệnh")
-                .setMessage("Đã nghe: "+phrase+"\n\nVí dụ: Bật quạt một, tắt quạt hai, bật máy bơm, mở cửa, đóng cửa, tắt tất cả tải, thử còi.")
-                .setPositiveButton("OK",null).show();
-            return;
+        for(int i=1;i<phrases.size();i++){
+            VoiceCommands.Cmd other=VoiceCommands.parse(phrases.get(i));
+            if(other!=null&&other!=cmd){status.setText("Có nhiều lệnh khác nhau. Hãy nói lại rõ hơn.");return;}
         }
-        new AlertDialog.Builder(this).setTitle("Xác nhận lệnh")
-            .setMessage("Đã nghe: "+phrase+"\n\nThực hiện: "+cmd.label+"?")
-            .setNegativeButton("Hủy",null)
-            .setPositiveButton("Thực hiện",new android.content.DialogInterface.OnClickListener(){
-                @Override public void onClick(android.content.DialogInterface dialog,int which){sendVoiceCommand(cmd,expectedHost);}
-            }).show();
+        sendVoiceCommand(cmd,expectedHost,expectedId,expectedToken);
     }
-    private void sendVoiceCommand(VoiceCommands.Cmd cmd,String expectedHost){
-        if(web==null||!expectedHost.equals(host)||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
-            status.setText("Mất kết nối hoặc đổi IP. Hãy kết nối lại.");return;
+    private String voiceQuery(VoiceCommands.Cmd cmd){
+        switch(cmd){
+            case FAN1_ON:return "op=set&device=fan1&state=on";
+            case FAN1_OFF:return "op=set&device=fan1&state=off";
+            case FAN2_ON:return "op=set&device=fan2&state=on";
+            case FAN2_OFF:return "op=set&device=fan2&state=off";
+            case PUMP_ON:return "op=set&device=pump&state=on";
+            case PUMP_OFF:return "op=set&device=pump&state=off";
+            case DOOR_OPEN:return "op=door&state=open";
+            case DOOR_CLOSE:return "op=door&state=closed";
+            case ALL_OFF:return "op=off";
+            case BEEP:return "op=beep";
+            default:throw new IllegalArgumentException("Unknown command");
         }
-        // Only the fixed allowlist selector is injected, never the speech transcript.
-        String js="(function(){try{if(typeof connected==='undefined'||!connected)return 'disconnected';"+
-            "var b=document.querySelector("+JSONObject.quote(cmd.selector)+");"+
-            "if(!b)return 'missing';if(b.disabled)return 'locked';b.click();return 'sent';"+
-            "}catch(e){return 'error';}})()";
-        web.evaluateJavascript(js,new ValueCallback<String>(){
-            @Override public void onReceiveValue(String value){
-                if("\"sent\"".equals(value))status.setText("Đã gửi lệnh: "+cmd.label+" · Xem kết quả ở trang điều khiển.");
-                else if("\"locked\"".equals(value))status.setText("Thiết bị chưa được cấp quyền hoặc đang bận. Kiểm tra trên web.");
-                else status.setText("Chưa gửi lệnh. Kiểm tra kết nối, mã truy cập và firmware.");
-            }
-        });
+    }
+    private void sendVoiceCommand(VoiceCommands.Cmd cmd,String ip,String id,String token){
+        voiceButton.setEnabled(false);status.setText("Đang gửi: "+cmd.label);
+        new Thread(()->{
+            String message;
+            try{
+                JSONObject info=probe(ip,"/api/info","");
+                if(!id.equals(info.optString("id"))||!"andy-home-v2".equals(info.optString("product"))||
+                    !ip.equals(host)||!id.equals(deviceId)||!token.equals(sessionToken)||destroyed)
+                    throw new java.io.IOException("Kết nối đã thay đổi");
+                requestJson(ip,"/api/command?"+voiceQuery(cmd),token,true);
+                message="Đã nhận lệnh: "+cmd.label+" (không xác nhận cơ khí).";
+            }catch(Exception e){message="Chưa xác nhận: "+cmd.label+" · "+e.getMessage()+" · Kiểm tra trạng thái, không tự gửi lại.";}
+            final String outcome=message;
+            runOnUiThread(()->{if(destroyed)return;voiceButton.setEnabled(true);status.setText(outcome);
+                if(ip.equals(host)&&allowed(Uri.parse(web.getUrl()==null?"":web.getUrl())))
+                    web.evaluateJavascript("if(typeof refresh==='function')refresh()",null);
+            });
+        }).start();
     }
     @Override protected void onDestroy(){
         destroyed=true;++sequence;handler.removeCallbacksAndMessages(null);stopDiscovery();
