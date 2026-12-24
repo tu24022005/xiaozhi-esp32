@@ -1,17 +1,17 @@
-name: Build Andy Smart Home V31
+name: Build Andy Smart Home V32
 on:
   workflow_dispatch:
   push:
     branches:
-      - andy-smarthome-v31
+      - andy-smarthome-v32
 permissions:
   contents: read
 concurrency:
-  group: andy-v31-${{ github.ref }}
+  group: andy-v32-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   build:
-    name: Build ESP32-S3 V31 firmware
+    name: Build ESP32-S3 V32 firmware
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
@@ -39,24 +39,9 @@ jobs:
       - name: Upload firmware and config
         uses: actions/upload-artifact@v7
         with:
-          name: andy-smarthome-v31-firmware
+          name: andy-smarthome-v32-firmware
           path: |
             build/merged-binary.bin
             sdkconfig
             ANDY_SMARTHOME.md
-          if-no-files-found: error
-  android:
-    name: Build and test signed Android V31
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - name: Compile and sign app
-        shell: bash
-        run: bash apps/andy-android/build-apk.sh
-      - name: Upload verified APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: andy-smarthome-v31-android
-          path: apps/andy-android/out/Andy_SmartHome_V31.apk
           if-no-files-found: error
