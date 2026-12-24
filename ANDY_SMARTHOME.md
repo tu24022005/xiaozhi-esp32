@@ -1,4 +1,4 @@
-# Andy Home V3 – ESP32-S3 N16R8
+# Andy Home V3.1 – ESP32-S3 N16R8
 
 This is a local, low-voltage educational model, not a certified alarm, lock or fire suppression system.
 - Web and Android read the same ESP32 HTTP API (port 8080), one-second status refresh, mDNS and persistent pairing. No Firebase or Internet port forwarding.
@@ -9,3 +9,7 @@ This is a local, low-voltage educational model, not a certified alarm, lock or f
 - Pump demonstration is one-shot, manually armed for a supervised simulated flame input, max approximately 5s, requires valid gas threshold and no gas fault/alarm. Manual pump limit approximately 30s. Gas fault/alarm stops loads. No unattended automatic suppression. Use only low-voltage model equipment.
 - Firmware image is merged at 0x0 for the ESP32-S3 N16R8 board. Do not erase unnecessarily; isolate hardware before flashing. Verify serial boot, Wi-Fi, then pair using the private serial key. Rotate any exposed key.
 - CI builds a test-signed APK (vn.andy.smarthome); incompatible signing keys require uninstall of the previous app and re-pairing. 
+
+## V3.1
+- Vietnamese Android voice supports up to six well-defined commands per utterance; rejects unknown/ambiguous/conflicting clauses. Executes sequentially, does not retry uncertain network results. On connection failure remaining commands are not sent.
+- Activity view shares the last 32 processed commands in RAM on the ESP32 (independent of alarm history): web, app, voice, Andy MCP and selected automatic events. Status reports GPIO/PWM command acceptance, not physical motion. Voice batch IDs group submissions. Both histories reset on reboot. No new GPIO mappings.
