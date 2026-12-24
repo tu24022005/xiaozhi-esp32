@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
     private volatile String deviceId="", sessionToken="";
     private static final String SERVICE="_andyhome._tcp.";
     private static final String KEY_ALIAS="AndyPairV2";
-    private boolean destroyed=false;
+    private volatile boolean destroyed=false;
     private int dp(int n){return (int)(n*getResources().getDisplayMetrics().density+0.5f);}
     private TextView text(String v,int size,int color){
         TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);return t;
@@ -317,7 +317,7 @@ public class MainActivity extends Activity {
         Button network=button("Kết nối ⚙");header.addView(network,new LinearLayout.LayoutParams(-2,dp(42)));
         top.addView(header);
         networkPanel=new LinearLayout(this);networkPanel.setOrientation(LinearLayout.VERTICAL);
-        network.setOnClickListener(v->networkPanel.setVisibility(networkPanel.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));
+        network.setOnClickListener(new View.OnClickListener(){public void onClick(View v){networkPanel.setVisibility(networkPanel.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);}});
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         address=new EditText(this);address.setSingleLine(true);address.setTextSize(15);address.setTextColor(INK);
         address.setHintTextColor(MUTED);address.setHint("IP ESP32");
@@ -445,7 +445,7 @@ public class MainActivity extends Activity {
     }
     private void sendVoiceCommand(VoiceCommands.Cmd cmd,String ip,String id,String token){
         voiceButton.setEnabled(false);status.setText("Đang gửi: "+cmd.label);
-        new Thread(()->{
+        new Thread(new Runnable(){public void run(){
             String message;
             try{
                 JSONObject info=probe(ip,"/api/info","");
@@ -456,11 +456,11 @@ public class MainActivity extends Activity {
                 message="Đã nhận lệnh: "+cmd.label+" (không xác nhận cơ khí).";
             }catch(Exception e){message="Chưa xác nhận: "+cmd.label+" · "+e.getMessage()+" · Kiểm tra trạng thái, không tự gửi lại.";}
             final String outcome=message;
-            runOnUiThread(()->{if(destroyed)return;voiceButton.setEnabled(true);status.setText(outcome);
+            runOnUiThread(new Runnable(){public void run(){if(destroyed)return;voiceButton.setEnabled(true);status.setText(outcome);
                 if(ip.equals(host)&&allowed(Uri.parse(web.getUrl()==null?"":web.getUrl())))
                     web.evaluateJavascript("if(typeof refresh==='function')refresh()",null);
-            });
-        }).start();
+            }});
+        }}).start();
     }
     @Override protected void onDestroy(){
         destroyed=true;++sequence;handler.removeCallbacksAndMessages(null);stopDiscovery();
