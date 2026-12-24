@@ -119,6 +119,9 @@ public class MainActivity extends Activity {
     private JSONObject probe(String ip,String path,String token) throws Exception{
         return requestJson(ip,path,token,false);
     }
+    private static class HttpFailure extends java.io.IOException {
+        final int code; HttpFailure(int code,String message){super(message);this.code=code;}
+    }
     private JSONObject requestJson(String ip,String path,String token,boolean post) throws Exception{
         if(!privateIp(ip))throw new java.io.IOException("IP");
         HttpURLConnection c=(HttpURLConnection)new URL("http://"+ip+":8080"+path).openConnection();
@@ -126,7 +129,7 @@ public class MainActivity extends Activity {
         c.setRequestProperty("Cache-Control","no-store");
         if(!token.isEmpty())c.setRequestProperty("X-Andy-Key",token);
         try{
-            if(post){c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(0);c.getOutputStream().close();}
+            if(post){c.setRequestProperty("X-Andy-Source","voice");c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(0);c.getOutputStream().close();}
             int code=c.getResponseCode();
             if(code!=200){
                 String message="HTTP "+code;
@@ -134,7 +137,7 @@ public class MainActivity extends Activity {
                     byte[] err=new byte[512];int n=in.read(err);
                     if(n>0)message=new String(err,0,n,StandardCharsets.UTF_8);
                 }
-                throw new java.io.IOException(message);
+                throw new HttpFailure(code,message);
             }
             ByteArrayOutputStream buf=new ByteArrayOutputStream();
             try(InputStream in=c.getInputStream()){
@@ -358,7 +361,7 @@ public class MainActivity extends Activity {
         if(validId(pairedId()))networkPanel.setVisibility(View.GONE);
         page.addView(top,new LinearLayout.LayoutParams(-1,-2));
         web=new WebView(this);web.setBackgroundColor(BG);
-        WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);
+        WebSettings settings=web.getSettings();settings.setUserAgentString(settings.getUserAgentString()+" AndyAndroid/3.1");settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
@@ -391,6 +394,7 @@ public class MainActivity extends Activity {
         if(validId(pairedId())&&privateIp(last))probeCandidate(last,pairedId(),false,true);else startDiscovery();
     }
     private void startVoice(){
+        status.setOnClickListener(null);
         if(web==null||host.isEmpty()||!validToken(sessionToken)||!validId(deviceId)||!allowed(Uri.parse(web.getUrl()==null?"":web.getUrl()))){
             status.setText("Kết nối IP ESP32 và nhập mã truy cập trên web trước.");return;
         }
@@ -399,7 +403,7 @@ public class MainActivity extends Activity {
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"vi-VN");
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS,3);
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT,"Ví dụ: Bật quạt một, tắt máy bơm, mở cửa");
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT,"Ví dụ: Bật hai quạt, mở cửa và tắt máy bơm");
         try { startActivityForResult(intent,SPEECH_REQUEST); }
         catch(ActivityNotFoundException|SecurityException e){
             voiceHost="";
@@ -417,16 +421,16 @@ public class MainActivity extends Activity {
         }
         ArrayList<String> phrases=data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
         if(phrases==null||phrases.isEmpty()||phrases.get(0)==null){status.setText("Chưa nghe rõ. Thử lại.");return;}
-        final VoiceCommands.Cmd cmd=VoiceCommands.parse(phrases.get(0));
+        final java.util.List<VoiceCommands.Cmd> cmds=VoiceCommands.parseBatch(phrases.get(0));
         float[] confidence=data.getFloatArrayExtra(RecognizerIntent.EXTRA_CONFIDENCE_SCORES);
-        if(cmd==null||(confidence!=null&&confidence.length>0&&confidence[0]>=0&&confidence[0]<0.4f)){
+        if(cmds==null||(confidence!=null&&confidence.length>0&&confidence[0]>=0&&confidence[0]<0.4f)){
             status.setText("Chưa nhận rõ lệnh: "+phrases.get(0));return;
         }
         for(int i=1;i<phrases.size();i++){
-            VoiceCommands.Cmd other=VoiceCommands.parse(phrases.get(i));
-            if(other!=null&&other!=cmd){status.setText("Có nhiều lệnh khác nhau. Hãy nói lại rõ hơn.");return;}
+            java.util.List<VoiceCommands.Cmd> other=VoiceCommands.parseBatch(phrases.get(i));
+            if(other!=null&&!other.equals(cmds)){status.setText("Có nhiều lệnh khác nhau. Hãy nói lại rõ hơn.");return;}
         }
-        sendVoiceCommand(cmd,expectedHost,expectedId,expectedToken);
+        sendVoiceCommands(cmds,expectedHost,expectedId,expectedToken);
     }
     private String voiceQuery(VoiceCommands.Cmd cmd){
         switch(cmd){
@@ -443,22 +447,44 @@ public class MainActivity extends Activity {
             default:throw new IllegalArgumentException("Unknown command");
         }
     }
-    private void sendVoiceCommand(VoiceCommands.Cmd cmd,String ip,String id,String token){
-        voiceButton.setEnabled(false);status.setText("Đang gửi: "+cmd.label);
+    private boolean sameConnection(String ip,String id,String token){
+        return ip.equals(host)&&id.equals(deviceId)&&token.equals(sessionToken)&&!destroyed;
+    }
+    private void sendVoiceCommands(java.util.List<VoiceCommands.Cmd> cmds,String ip,String id,String token){
+        voiceButton.setEnabled(false);status.setText("Đang gửi "+cmds.size()+" lệnh…");
         new Thread(new Runnable(){public void run(){
-            String message;
+            String batch=java.util.UUID.randomUUID().toString().replace("-","").substring(0,12);
+            StringBuilder details=new StringBuilder();
+            int ok=0,rejected=0,unknown=0,skipped=0;
+            boolean stop=false;
             try{
                 JSONObject info=probe(ip,"/api/info","");
                 if(!id.equals(info.optString("id"))||!"andy-home-v2".equals(info.optString("product"))||
-                    !ip.equals(host)||!id.equals(deviceId)||!token.equals(sessionToken)||destroyed)
+                    !sameConnection(ip,id,token))
                     throw new java.io.IOException("Kết nối đã thay đổi");
-                requestJson(ip,"/api/command?"+voiceQuery(cmd),token,true);
-                message="Đã nhận lệnh: "+cmd.label+" (không xác nhận cơ khí).";
-            }catch(Exception e){message="Chưa xác nhận: "+cmd.label+" · "+e.getMessage()+" · Kiểm tra trạng thái, không tự gửi lại.";}
-            final String outcome=message;
-            runOnUiThread(new Runnable(){public void run(){if(destroyed)return;voiceButton.setEnabled(true);status.setText(outcome);
-                if(ip.equals(host)&&allowed(Uri.parse(web.getUrl()==null?"":web.getUrl())))
-                    web.evaluateJavascript("if(typeof refresh==='function')refresh()",null);
+            }catch(Exception e){stop=true;}
+            for(VoiceCommands.Cmd cmd:cmds){
+                if(stop||!sameConnection(ip,id,token)){
+                    ++skipped;details.append("\n– ").append(cmd.label).append(": chưa gửi");continue;
+                }
+                try{
+                    requestJson(ip,"/api/command?"+voiceQuery(cmd)+"&batch="+batch,token,true);
+                    ++ok;details.append("\n✓ ").append(cmd.label).append(": ESP32 đã nhận");
+                }catch(HttpFailure e){
+                    if(e.code==409||e.code==400){++rejected;details.append("\n× ").append(cmd.label).append(": ").append(e.getMessage());}
+                    else {++unknown;stop=true;details.append("\n? ").append(cmd.label).append(": chưa xác nhận; dừng nhóm lệnh");}
+                }catch(Exception e){
+                    ++unknown;stop=true;details.append("\n? ").append(cmd.label).append(": chưa xác nhận; dừng nhóm lệnh");
+                }
+            }
+            final String summary=ok+"/"+cmds.size()+" lệnh được ESP32 chấp nhận · "+rejected+" từ chối · "+unknown+" chưa rõ · "+skipped+" chưa gửi.";
+            final String outcome=summary+details.toString();
+            runOnUiThread(new Runnable(){public void run(){if(destroyed)return;voiceButton.setEnabled(true);status.setText(summary+" Chạm để xem chi tiết.");
+                status.setOnClickListener(new View.OnClickListener(){public void onClick(View v){
+                    new AlertDialog.Builder(MainActivity.this).setTitle("Kết quả lệnh giọng nói").setMessage(outcome).setPositiveButton("Đóng",null).show();
+                }});
+                if(sameConnection(ip,id,token)&&allowed(Uri.parse(web.getUrl()==null?"":web.getUrl())))
+                    web.evaluateJavascript("if(typeof navigate==='function'&&document.getElementById('activity'))navigate('activity');if(typeof refresh==='function')refresh()",null);
             }});
         }}).start();
     }
