@@ -51,6 +51,11 @@ class SmartHomeController {
     static constexpr gpio_num_t buzzer_pin_ = GPIO_NUM_11;
     static constexpr int64_t demo_pump_us_ = 5LL * 1000 * 1000;
     static constexpr int gas_hysteresis_ = 100;
+    static constexpr int64_t demo_session_us_ = 10LL * 60 * 1000 * 1000;
+    static constexpr int64_t demo_cooldown_us_ = 20LL * 1000 * 1000;
+    static constexpr unsigned demo_session_limit_ = 3;
+    int64_t demo_session_deadline_ = 0, demo_next_start_ = 0;
+    unsigned demo_remaining_ = 0;
     bool buzzer_pin_ok_ = false, buzzer_fault_ = false, buzzer_on_ = false;
     bool alarm_armed_ = false, gas_alarm_ = false, gas_fault_ = false, flame_alarm_ = false;
     int gas_threshold_ = -1, flame_active_ = -1;
@@ -438,8 +443,13 @@ class SmartHomeController {
 
     ToolResult ConfigureAlarm(int flame, int threshold) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!network_available_ || !timer_ok_ || !buzzer_pin_ok_ || buzzer_fault_ || alarm_armed_)
-            return std::unexpected(std::string("Không thể cấp quyền cảnh báo; kiểm tra GPIO11, mạng và timer hoặc tắt cấu hình cũ."));
+        if (!network_available_ || !timer_ok_ || !buzzer_pin_ok_ || buzzer_fault_)
+            return std::unexpected(std::string("Không thể lưu cảnh báo; kiểm tra GPIO11, mạng và timer."));
+        if (alarm_armed_ && (gas_alarm_ || gas_fault_ || flame_alarm_ ||
+            pump_demo_armed_ || on_[0] || on_[1] || on_[2] || buzzer_test_deadline_ ||
+            (flame_active_ >= 0 && gpio_get_level(GPIO_NUM_2)==flame_active_) ||
+            (gas_threshold_ >= 0 && (!GasValid(ReadGasLocked()) || ReadGasLocked() >= gas_threshold_ - gas_hysteresis_))))
+            return std::unexpected(std::string("Giữ nguyên giám sát cũ: chỉ sửa ở trạng thái nền ổn định, không cảnh báo và đã tắt tải."));
         if (flame != -1 && (flame < 0 || flame > 1 || !flame_ok_ || gpio_get_level(GPIO_NUM_2) == flame))
             return std::unexpected(std::string("Hãy chọn mức kích hoạt DO đối lập với mức không kích ở điều kiện thử ban đầu."));
         if (threshold != -1) {
@@ -482,7 +492,7 @@ class SmartHomeController {
         return ReturnValue{std::string("Đã yêu cầu thử còi khoảng 2 giây.")};
     }
 
-    ToolResult ArmPumpDemo() {
+    ToolResult ArmPumpDemo(bool repeated = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         const int raw = ReadGasLocked();
         if (!network_available_ || !armed_ || !timer_ok_ || !alarm_armed_ || buzzer_fault_ ||
@@ -491,7 +501,12 @@ class SmartHomeController {
             flame_alarm_ || gpio_get_level(GPIO_NUM_2) == flame_active_ || on_[2] || pump_demo_armed_)
             return std::unexpected(std::string("Chỉ cho phép một lần thử bơm khi relay/còi/sensor đã cấu hình, gas nền hợp lệ và DO lửa chưa kích hoạt."));
         pump_demo_armed_ = true;
-        return ReturnValue{std::string("Đã cho phép một lần thử bơm nước DC tối đa 5 giây bằng tín hiệu lửa giả lập.")};
+        demo_session_deadline_ = repeated ? esp_timer_get_time()+demo_session_us_ : 0;
+        demo_next_start_ = 0;
+        demo_remaining_ = repeated ? demo_session_limit_ : 1;
+        return ReturnValue{std::string(repeated ?
+            "Phiên tự động mô hình 10 phút, tối đa 3 lần; chỉ tín hiệu giả lập, phải giám sát."
+            : "Đã cho phép một lần thử bơm nước DC tối đa 5 giây bằng tín hiệu lửa giả lập.")};
     }
 
     ToolResult CancelPumpDemo() {
@@ -534,18 +549,33 @@ class SmartHomeController {
         }
         const bool gas_healthy_now = gas_threshold_ >= 0 && GasValid(gas_sample) &&
             gas_sample < gas_threshold_ - gas_hysteresis_ && !gas_block;
-        if (gas_block || buzzer_fault_ || !network_available_) pump_demo_armed_ = false;
-        if (auto_pump_running_ && (!flame_alarm_ || !gas_healthy_now || buzzer_fault_ || !network_available_))
-            DriveLocked(2, false);
-
+        const bool expired = demo_session_deadline_ && now >= demo_session_deadline_;
+        if (pump_demo_armed_ && (!gas_healthy_now || buzzer_fault_ || !network_available_ || expired)) {
+            pump_demo_armed_ = false;
+            RecordActivityLocked("Dừng chế độ bơm tự động","auto",true,expired?"Hết phiên mô hình":"Điều kiện gas, mạng hoặc còi không hợp lệ");
+        }
+        if (auto_pump_running_ && (!flame_alarm_ || !gas_healthy_now || buzzer_fault_ || !network_available_ || expired)) {
+            const bool stopped=DriveLocked(2, false);
+            if (!stopped) pump_demo_armed_=false;
+            RecordActivityLocked("Tắt bơm tự động","auto",stopped,stopped?"Tín hiệu kết thúc hoặc khóa bảo vệ":"Lỗi tín hiệu GPIO; ngắt nguồn tải");
+        }
         if (pump_demo_armed_ && !flame_before && flame_alarm_) {
-            pump_demo_armed_ = false; // one supervised pulse, never retriggers without local approval
-            if (network_available_ && armed_ && timer_ok_ && !on_[2] && gas_healthy_now &&
+            const bool repeat=demo_session_deadline_!=0;
+            if (!repeat) pump_demo_armed_=false;
+            if (repeat && now < demo_next_start_) {
+                RecordActivityLocked("Bỏ qua lần kích bơm","auto",false,"Đang nghỉ bơm; phải có cạnh tín hiệu mới sau thời gian nghỉ");
+            } else if (network_available_ && armed_ && timer_ok_ && !on_[2] && gas_healthy_now &&
                 !buzzer_fault_ && DriveLocked(2, true)) {
                 auto_pump_running_ = true;
                 pump_deadline_ = now + demo_pump_us_;
+                demo_next_start_=now+demo_pump_us_+demo_cooldown_us_;
+                if(demo_remaining_) --demo_remaining_;
+                if(!demo_remaining_) pump_demo_armed_=false;
                 ESP_LOGI(TAG, "Demo flame signal: pump ON for at most 5s");
                 RecordActivityLocked("Bật bơm thử tối đa 5 giây","auto",true,"Tín hiệu mô hình, chưa xác nhận bơm vật lý");
+            } else {
+                pump_demo_armed_=false;
+                RecordActivityLocked("Bật bơm tự động","auto",false,"Không đủ điều kiện hoặc lỗi GPIO");
             }
         }
         if (buzzer_test_deadline_ && now >= buzzer_test_deadline_) buzzer_test_deadline_ = 0;
@@ -646,13 +676,16 @@ class SmartHomeController {
                  "\"door_armed\":%s,\"door_target\":\"%s\",\"door_pulsing\":%s,\"door_fault\":%s,"
                  "\"alarm_armed\":%s,\"gas_threshold\":%d,\"gas_alarm\":%s,\"gas_fault\":%s,"
                  "\"flame_active\":%d,\"flame_alarm\":%s,\"buzzer_on\":%s,\"buzzer_fault\":%s,"
-                 "\"pump_demo_armed\":%s,\"auto_pump_running\":%s,\"profile_ok\":%s,\"history_rev\":%lu,\"history_count\":%u}",
+                 "\"pump_demo_armed\":%s,\"auto_pump_running\":%s,\"pump_auto_remaining\":%u,\"pump_auto_seconds\":%lld,\"pump_auto_cooldown\":%lld,\"profile_ok\":%s,\"history_rev\":%lu,\"history_count\":%u}",
                  Bool(armed_), Bool(active_low_), Bool(on_[0]), Bool(on_[1]),
                  Bool(on_[2]), gas, flame, Bool(timer_ok_), Bool(door_armed_),
                  door_target_ < 0 ? "unknown" : door_target_ == 1 ? "open" : "closed",
                  Bool(door_deadline_ != 0), Bool(door_fault_), Bool(alarm_armed_),
                  gas_threshold_, Bool(gas_alarm_), Bool(gas_fault_), flame_active_, Bool(flame_alarm_),
                  Bool(buzzer_on_), Bool(buzzer_fault_), Bool(pump_demo_armed_), Bool(auto_pump_running_),
+                 pump_demo_armed_ ? demo_remaining_ : 0U,
+                 (long long)(pump_demo_armed_ && demo_session_deadline_>esp_timer_get_time() ? (demo_session_deadline_-esp_timer_get_time()+999999)/1000000 : 0),
+                 (long long)(pump_demo_armed_ && demo_next_start_>esp_timer_get_time() ? (demo_next_start_-esp_timer_get_time()+999999)/1000000 : 0),
                  Bool(profile_ok_), (unsigned long)history_rev_, (unsigned)log_count_);
         return out;
     }
@@ -731,7 +764,7 @@ class SmartHomeController {
     static esp_err_t Info(httpd_req_t* r) {
         auto& self = Self(r);
         return Reply(r, "200 OK", "application/json",
-            std::string("{\"product\":\"andy-home-v2\",\"ui_version\":31,\"id\":\"") + self.device_id_ +
+            std::string("{\"product\":\"andy-home-v2\",\"ui_version\":32,\"id\":\"") + self.device_id_ +
             "\",\"port\":8080}");
     }
 
@@ -818,10 +851,10 @@ class SmartHomeController {
             }
             auto result = self.ConfigureAlarm(flame, threshold);
             return logged("Cấu hình cảnh báo",bool(result),result?"Đã nhận cấu hình":result.error());
-        } else if (action == "alarm_off" || action == "beep" || action == "pump_demo" || action == "pump_cancel") {
+        } else if (action == "alarm_off" || action == "beep" || action == "pump_demo" || action == "pump_auto" || action == "pump_cancel") {
             auto result = action == "alarm_off" ? self.DisableAlarm() : action == "beep" ? self.TestBuzzer() :
-                          action == "pump_demo" ? self.ArmPumpDemo() : self.CancelPumpDemo();
-            const char* label=action=="alarm_off"?"Tắt giám sát":action=="beep"?"Thử còi":action=="pump_demo"?"Cho phép thử bơm":"Hủy thử bơm";
+                          action == "pump_demo" ? self.ArmPumpDemo() : action == "pump_auto" ? self.ArmPumpDemo(true) : self.CancelPumpDemo();
+            const char* label=action=="alarm_off"?"Tắt giám sát":action=="beep"?"Thử còi":action=="pump_demo"?"Cho phép thử bơm":action=="pump_auto"?"Bật phiên bơm tự động":"Hủy thử bơm";
             return logged(label,bool(result),result?"ESP32 đã nhận lệnh":result.error());
         } else if (action == "door_arm") {
             bool ok=self.ArmDoor();return logged("Cấp quyền servo",ok,ok?"Đã cấp quyền":"Không thể cấp quyền servo. Kiểm tra nguồn, mạng và trạng thái.");
@@ -857,7 +890,7 @@ class SmartHomeController {
 
     static constexpr const char* kPage = R"HTML(<!doctype html>
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Andy Home · V3.1</title>
+<title>Andy Home · V3.2</title>
 <style>
 :root{color-scheme:dark;--bg:#09131f;--panel:#142335;--panel2:#101c2b;--ink:#f4f7fd;--muted:#a1b2c6;--line:#2b3e54;--accent:#5de2d1;--blue:#72b9ff;--red:#ff8389;--amber:#f6c374;--nav:#101c2b;--shadow:0 16px 36px #0003;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
 :root.light{color-scheme:light;--bg:#f1f6fa;--panel:#fff;--panel2:#e6eef5;--ink:#10273a;--muted:#536b80;--line:#d4e0e9;--accent:#007c71;--blue:#1464a6;--red:#af253e;--amber:#885700;--nav:#fff;--shadow:0 12px 30px #26496610}
@@ -865,7 +898,7 @@ class SmartHomeController {
 @media(min-width:820px){.shell{padding:30px 34px 110px}.home-layout{display:grid;grid-template-columns:1.1fr 1fr;gap:24px;align-items:start}.home-layout .section-title:first-child{margin-top:0}.devices{grid-template-columns:repeat(4,minmax(0,1fr))}.card{padding:20px}.hero{padding:28px}.top{margin-bottom:32px}}@media(max-width:500px){.shell{padding:16px 14px 105px}.hero{padding:18px}.hero h2{font-size:22px}.grid.sensors,.setup-grid{grid-template-columns:1fr}.quick{gap:7px}.quick button{padding:11px 8px;font-size:13px}.card{padding:15px}.hero-grid>div{padding:8px}.hero-grid strong{font-size:12px}.device .state{font-size:15px}.statusbox{bottom:77px}}
 .activity-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.activity-stats .card{padding:14px}.activity-stats strong{display:block;font-size:25px;margin-top:5px}.ok-color{color:var(--accent)}.bad-color{color:var(--red)}.activity-status{border-radius:999px;padding:5px 9px;border:1px solid var(--line);font-size:12px;white-space:nowrap;font-weight:700}.activity-status.ok{color:var(--accent)}.activity-status.bad{color:var(--red)}.activity-row{align-items:flex-start!important}.activity-row h3{overflow-wrap:anywhere}.activity-row p{overflow-wrap:anywhere}.activity-row .entry-main{flex:1}.activity-head{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap}.activity-row .ico{flex-shrink:0}.nav-mini{font-size:11px!important}@media(max-width:380px){nav{gap:2px;padding-left:3px;padding-right:3px}nav button{font-size:10px}.activity-row{padding:12px!important}.activity-stats .card{padding:10px}.activity-status{font-size:11px}}
 </style></head><body><main class="shell">
-<header class="top"><div class="brand"><div class="mark">A</div><div><b>Andy Home</b><small>ESP32-S3 · V3.1</small></div></div><span id="connection" class="pill">Chưa kết nối</span></header>
+<header class="top"><div class="brand"><div class="mark">A</div><div><b>Andy Home</b><small>ESP32-S3 · V3.2</small></div></div><span id="connection" class="pill">Chưa kết nối</span></header>
 <div id="home" class="view">
 <div class="heading"><div><p id="date" class="date"></p><h1 id="greeting">Ngôi nhà của bạn</h1></div><button id="settingsShortcut" class="small">Cài đặt</button></div>
 <div class="home-layout"><div>
@@ -888,7 +921,7 @@ class SmartHomeController {
 <article class="card device" id="cardpump"><div class="device-head"><span class="ico">♢</span><span class="dot"></span></div><h3>Máy bơm</h3><p class="muted">GPIO10 · IN3 · ≤30s</p><div class="state" id="pump">—</div><div class="actions"><button data-dev="pump" data-state="on" disabled>Bật</button><button data-dev="pump" data-state="off" disabled>Tắt</button></div></article>
 <article class="card device" id="carddoor"><div class="device-head"><span class="ico">▯</span><span class="dot"></span></div><h3>Cửa mô hình</h3><p class="muted">SG90 · GPIO12</p><div class="state" id="doorstate">—</div><div class="actions"><button id="dooropen" disabled>Mở</button><button id="doorclose" disabled>Đóng</button></div></article>
 </div>
-<div class="section-title"><h2>Bơm tự động mô hình</h2></div><article class="card"><p id="pumpdemostate">—</p><p class="muted">Thử một lần tối đa 5 giây, chỉ dùng tín hiệu giả lập, nước DC thấp áp và người giám sát. Không tự chạy lại khi khởi động.</p><label class="check"><input type="checkbox" id="pumpverified">Đã kiểm tra bơm có nước, relay và nguồn tải.</label><div class="actions"><button id="pumpdemo" disabled>Cho phép một lần thử</button><button id="pumpcancel" class="danger" disabled>Hủy thử</button></div></article>
+<div class="section-title"><h2>Bơm tự động mô hình</h2></div><article class="card"><p id="pumpdemostate">—</p><p id="pumpreason" class="muted">Chưa kết nối.</p><p class="muted">Phiên tự động có giám sát 10 phút, tối đa 3 lần kích mới, mỗi lần tối đa 5 giây và nghỉ ít nhất 20 giây. Chỉ nước DC thấp áp và tín hiệu giả lập, không dùng lửa/gas thật. Không khôi phục phiên sau khi khởi động.</p><label class="check"><input type="checkbox" id="pumpverified">Đã kiểm tra bơm có nước, relay và nguồn tải.</label><div class="actions"><button id="pumpauto" class="primary" disabled>Bật bơm tự động mô hình</button><button id="pumpdemo" disabled>Thử một lần</button><button id="pumpcancel" class="danger" disabled>Hủy thử</button></div></article>
 </div>
 <div id="alerts" class="view" hidden>
 <div class="heading"><div><h1>Nhật ký cảnh báo</h1><p>32 sự kiện gần nhất trên ESP32</p></div><button id="clearHistory" class="small danger" disabled>Xóa</button></div>
@@ -907,15 +940,15 @@ class SmartHomeController {
 <article class="card"><h2>Kết nối thiết bị</h2><p id="deviceurl">Đang đọc tên thiết bị…</p><label for="key">Mã ghép nối từ Serial Monitor</label><input id="key" type="password" autocomplete="off" maxlength="32" placeholder="32 ký tự HEX"><label class="check"><input type="checkbox" id="remember">Ghi nhớ trên máy cá nhân</label><div class="actions"><button id="connect" class="primary">Kết nối</button><button id="logout" class="danger">Quên mã</button></div><p id="access">Chưa xác thực</p><p class="muted">Wi-Fi tin cậy; HTTP nội bộ không mã hóa. Không mở cổng ra Internet.</p><div class="actions"><button id="wifisetup" disabled>Đổi Wi-Fi</button><button id="rotatekey" class="danger" disabled>Đổi mã ghép nối</button></div><div id="wifihelp" hidden><p>Chuyển điện thoại/PC sang Wi-Fi Xiaozhi, mở <a href="http://192.168.4.1/">192.168.4.1</a>, nhập Wi-Fi 2,4 GHz mới, kết nối lại mạng mới và tìm Andy.</p></div></article>
 <article class="card" id="setup"><h2>Relay · thiết lập một lần</h2><p id="relaystate">Chưa kết nối.</p><p class="muted">Ngắt tải, xác minh điện áp logic và điện trở kéo trạng thái tắt khi reset. Quyền đã kiểm tra được lưu, tải luôn khởi động ở trạng thái tắt.</p><label for="polarity">Mức kích relay</label><select id="polarity"><option value="">Chọn sau khi kiểm tra</option><option value="low">LOW bật</option><option value="high">HIGH bật</option></select><label class="check"><input type="checkbox" id="verified">Đã kiểm tra tương thích 3.3V, cực tính, nguồn và ngắt tải.</label><div class="actions"><button id="arm" class="primary" disabled>Lưu & bật quyền</button><button id="disarm" class="danger" disabled>Khóa relay</button></div></article>
 <article class="card"><h2>Servo SG90</h2><p id="dooraccess">—</p><p class="muted">GPIO12 · nguồn 5V riêng, GND chung. Chỉ dùng cho cửa mô hình. PWM khoảng 1,2s; không xác nhận vị trí thật. Không tự mở khi khởi động.</p><label class="check"><input type="checkbox" id="doorverified">Đã kiểm tra servo không tải, nguồn và hành trình.</label><div class="actions"><button id="doorarm" class="primary" disabled>Lưu & bật quyền</button><button id="doordisable" class="danger" disabled>Khóa servo</button></div></article>
-<article class="card" id="alarmSetup"><h2>Giám sát · GPIO11</h2><p id="alertSetupStatus">—</p><label for="flamecfg">Mức kích DO lửa đã xác minh</label><select id="flamecfg"><option value="off">Tắt / chưa xác minh</option><option value="low">LOW (0)</option><option value="high">HIGH (1)</option></select><label for="gascfg">Ngưỡng ADC thử MQ-2 (101–4094)</label><input id="gascfg" type="number" min="101" max="4094" step="1" placeholder="Bỏ trống = tắt"><p class="muted">Nền phải hợp lệ, thấp hơn ngưỡng ít nhất 100. Không dùng giá trị ppm giả. Chỉ thử tín hiệu mô phỏng.</p><label class="check"><input type="checkbox" id="alarmverified">Đã kiểm tra driver còi HIGH, cảm biến và nguồn.</label><div class="actions"><button id="alarmarm" class="primary" disabled>Lưu & bật giám sát</button><button id="alarmoff" class="danger" disabled>Tắt giám sát</button></div></article>
+<article class="card" id="alarmSetup"><h2>Giám sát · GPIO11</h2><p id="alertSetupStatus">—</p><label for="flamecfg">Mức kích DO lửa đã xác minh</label><select id="flamecfg"><option value="off">Tắt / chưa xác minh</option><option value="low">LOW (0)</option><option value="high">HIGH (1)</option></select><label for="gascfg">Ngưỡng ADC thử MQ-2 (101–4094)</label><input id="gascfg" type="number" min="101" max="4094" step="1" placeholder="Bỏ trống = tắt"><p class="muted">Nền phải hợp lệ, thấp hơn ngưỡng ít nhất 100. Không dùng giá trị ppm giả. Chỉ thử tín hiệu mô phỏng.</p><label class="check"><input type="checkbox" id="alarmverified">Đã kiểm tra driver còi HIGH, cảm biến và nguồn.</label><p id="alarmeditnote" class="muted"></p><div class="actions"><button id="alarmarm" class="primary" disabled>Lưu & bật giám sát</button><button id="alarmreset" hidden>Hoàn tác</button><button id="alarmoff" class="danger" disabled>Tắt giám sát</button></div></article>
 <article class="card"><h2>Giao diện</h2><p>Chọn kiểu hiển thị trên thiết bị này.</p><div class="chips"><button id="darkTheme" class="selected">Tối</button><button id="lightTheme">Sáng</button></div></article>
-<article class="card"><h2>Hệ thống</h2><p>Andy V3.1 · ESP32-S3 N16R8</p><p>Đồng bộ LAN · cùng Wi-Fi</p><p class="muted">Hai quạt, bơm DC, cửa SG90, MQ-2, DO lửa và còi. Không thêm chân hoặc thiết bị giả.</p><p id="profilewarn" hidden>Không lưu được cấu hình. Kiểm tra lại sau khi khởi động.</p></article>
+<article class="card"><h2>Hệ thống</h2><p>Andy V3.2 · ESP32-S3 N16R8</p><p>Đồng bộ LAN · cùng Wi-Fi</p><p class="muted">Hai quạt, bơm DC, cửa SG90, MQ-2, DO lửa và còi. Không thêm chân hoặc thiết bị giả.</p><p id="profilewarn" hidden>Không lưu được cấu hình. Kiểm tra lại sau khi khởi động.</p></article>
 </div></div>
 <div id="message" class="statusbox" role="status" aria-live="polite"></div>
 </main><nav aria-label="Điều hướng"><button data-page="home" class="selected"><strong>⌂</strong>Trang chủ</button><button data-page="devices"><strong>▦</strong>Thiết bị</button><button data-page="alerts"><strong>♧</strong>Cảnh báo</button><button data-page="activity" class="nav-mini"><strong>≡</strong>Hoạt động</button><button data-page="settings"><strong>⚙</strong>Cài đặt</button></nav>
 <script>
 const el=id=>document.getElementById(id);
-let key='',connected=false,busy=false,refreshing=false,wifiSwitching=false,state=null,page='home',filter='all',logs=[],activity=[],actFilter='all',historyRev=-1,historyBusy=false,lastMessage=0;
+let key='',connected=false,busy=false,refreshing=false,wifiSwitching=false,state=null,page='home',filter='all',logs=[],activity=[],actFilter='all',historyRev=-1,historyBusy=false,lastMessage=0,alarmDraft=false,commandRev=0;
 const $all=s=>Array.from(document.querySelectorAll(s));
 const text=(id,value)=>{el(id).textContent=value};
 function message(s){text('message',s);lastMessage=Date.now();}
@@ -931,12 +964,38 @@ function controls(){
   el('doorarm').disabled=lock||door||s.door_fault||!el('doorverified').checked;
   el('doordisable').disabled=lock||!door;
   el('dooropen').disabled=el('doorclose').disabled=lock||!door||s.door_pulsing||s.door_fault;
-  el('alarmarm').disabled=lock||alarm||s.buzzer_fault||!el('alarmverified').checked;
+  const editingBlocked=alarm&&(s.gas_alarm||s.gas_fault||s.flame_alarm||s.pump_demo_armed||s.pump||s.fan1||s.fan2);
+  el('alarmarm').disabled=lock||s.buzzer_fault||!el('alarmverified').checked||editingBlocked||(alarm&&!alarmDraft);
+  el('alarmarm').textContent=alarm?'Lưu thay đổi':'Lưu & bật giám sát';
+  el('alarmreset').hidden=!alarmDraft;el('alarmreset').disabled=lock;
+  el('gascfg').disabled=el('flamecfg').disabled=lock;
+  text('alarmeditnote',editingBlocked?'Tắt tải, kết thúc phiên thử và đợi tín hiệu nền ổn định trước khi sửa.':alarmDraft?'Đang nhập — dữ liệu trực tiếp không ghi đè. Bấm Lưu thay đổi khi xong.':'Có thể sửa ngưỡng khi giám sát đang bật.');
   el('alarmoff').disabled=lock||!alarm;
   el('beeptest').disabled=el('heroBeep').disabled=lock||!alarm||s.buzzer_fault;
-  el('pumpdemo').disabled=lock||!armed||!alarm||s.gas_threshold<0||s.flame_active<0||gasBlock||s.flame_alarm||s.buzzer_fault||s.pump_demo_armed||s.auto_pump_running||!el('pumpverified').checked;
+  const why=pumpBlock(s);
+  el('pumpdemo').disabled=el('pumpauto').disabled=lock||!!why||!el('pumpverified').checked;
+  text('pumpreason',!connected?'Chưa kết nối.':why||(!el('pumpverified').checked?'Xác nhận đã kiểm tra mô hình để bật phiên thử.':'Sẵn sàng nhận tín hiệu giả lập mới.'));
   el('pumpcancel').disabled=lock||(!s.pump_demo_armed&&!s.auto_pump_running);
   el('wifisetup').disabled=el('rotatekey').disabled=el('clearHistory').disabled=el('clearActivity').disabled=lock;
+}
+function pumpBlock(s){
+ if(!s.armed)return 'Relay chưa được cấp quyền.';
+ if(!s.pump_timer_ok)return 'Bộ định thời bơm chưa sẵn sàng.';
+ if(!s.alarm_armed)return 'Chưa bật giám sát.';
+ if(s.gas_threshold<0)return 'Chưa lưu ngưỡng MQ-2 trong Cài đặt.';
+ if(s.gas_fault||!(s.gas_raw>0&&s.gas_raw<4095))return 'ADC MQ-2 lỗi hoặc ngoài dải.';
+ if(s.gas_alarm||s.gas_raw>=s.gas_threshold-100)return 'Tín hiệu gas chưa về mức nền thử.';
+ if(s.flame_active<0||s.flame_do<0)return 'Chưa xác minh tín hiệu DO lửa.';
+ if(s.flame_alarm||s.flame_do===s.flame_active)return 'Đợi tín hiệu lửa giả lập ngừng trước khi bắt đầu phiên.';
+ if(s.buzzer_fault)return 'GPIO còi lỗi.';
+ if(s.pump_demo_armed||s.auto_pump_running)return 'Phiên thử đang hoạt động.';
+ if(s.pump)return 'Tắt bơm thủ công trước khi thử tự động.';
+ return '';
+}
+function syncAlarmSettings(s){
+ if(!s)return;
+ el('flamecfg').value=s.flame_active<0?'off':s.flame_active?'high':'low';
+ el('gascfg').value=s.gas_threshold<0?'':String(s.gas_threshold);
 }
 async function request(path,method='GET'){const r=await fetch(path,{method,headers:{'X-Andy-Key':key,'X-Andy-Source':typeof navigator!=='undefined'&&navigator.userAgent.includes('AndyAndroid/')?'app':'web'},cache:'no-store'});if(!r.ok){const e=Error(await r.text());e.status=r.status;throw e;}return r.json();}
 function show(s){
@@ -955,10 +1014,10 @@ function show(s){
   text('heroGas',s.gas_raw>=0?s.gas_raw:'—');text('heroFlame',s.flame_do<0?'—':s.flame_do?'HIGH':'LOW');text('heroMonitor',s.alarm_armed?'Đang bật':'Chưa bật');
   text('alertstate',alert?warnings.join(' · '):s.alarm_armed?'Chưa có tín hiệu cảnh báo':'Chưa bật giám sát');
   const alarmLine=(s.alarm_armed?'Giám sát đang bật':'Giám sát chưa bật')+(s.buzzer_fault?' · lỗi còi':s.buzzer_on?' · GPIO còi đang bật':'');
-  text('alarmstatus',alarmLine);text('alertSetupStatus',alarmLine);text('pumpdemostate',s.auto_pump_running?'Bơm thử đang chạy (≤5s)':s.pump_demo_armed?'Đã cho phép một lần thử':'Chưa cho phép / đã kết thúc');
+  text('alarmstatus',alarmLine);text('alertSetupStatus',alarmLine);text('pumpdemostate',s.auto_pump_running?'Bơm thử đang chạy (≤5s)':s.pump_demo_armed?(s.pump_auto_seconds>0?'Đang chờ tín hiệu · còn '+s.pump_auto_remaining+' lần / '+s.pump_auto_seconds+' giây'+(s.pump_auto_cooldown>0?' · nghỉ '+s.pump_auto_cooldown+' giây':''):'Đã cho phép một lần thử'):'Tự động chưa bật / đã kết thúc');
   text('relaystate',s.armed?'Đã cấp quyền · '+(s.relay_active_low?'LOW bật':'HIGH bật'):'Relay chưa cấp quyền');
   if(s.armed)el('polarity').value=s.relay_active_low?'low':'high';
-  if(s.alarm_armed){el('flamecfg').value=s.flame_active<0?'off':s.flame_active?'high':'low';el('gascfg').value=s.gas_threshold<0?'':String(s.gas_threshold);}
+  if(!alarmDraft&&document.activeElement!==el('gascfg')&&document.activeElement!==el('flamecfg'))syncAlarmSettings(s);
   for(const n of ['fan1','fan2','pump']){text(n,!s.armed?'Chưa cấp quyền':s[n]?'BẬT':'TẮT');el(n).classList.toggle('off',!s[n]);el('card'+n).classList.toggle('active',!!s[n]);}
   text('fanCount',s.armed?((s.fan1?1:0)+(s.fan2?1:0))+'/2':'—');text('pumpSummary',s.armed?(s.pump?'BẬT':'TẮT'):'—');
   text('dooraccess',s.door_fault?'Lỗi servo · cần reset an toàn':s.door_armed?'Đã cấp quyền servo':'Servo chưa cấp quyền');
@@ -968,11 +1027,11 @@ function show(s){
   controls();
 }
 function fail(e){connected=false;state=null;text('connection','Mất kết nối');el('connection').classList.toggle('online',false);text('access','Mất kết nối / chưa xác thực');el('hero').classList.toggle('offline',true);el('hero').classList.toggle('alert',false);text('heroCaption','NGOẠI TUYẾN');text('heroTitle','Không có dữ liệu trực tiếp');text('heroText','Kiểm tra Wi-Fi hoặc ghép nối lại.');for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess','alarmstatus','alertstate','pumpdemostate','heroGas','heroFlame','heroMonitor','fanCount','pumpSummary','relaystate','alertSetupStatus','gasLabel','flameLabel','gasLimit','flamePolarity'])text(n,'—');el('gasBar').style.width='0%';for(const n of ['gasCard','flameCard'])el(n).classList.toggle('warn',false);for(const n of ['cardfan1','cardfan2','cardpump','carddoor'])el(n).classList.toggle('active',false);logs=[];activity=[];historyRev=-1;renderHistory();renderActivity();controls();if(e)message(e.message);}
-async function refresh(){if(!key||busy||refreshing||wifiSwitching)return;refreshing=true;const current=key;try{const s=await request('/api/status');if(key!==current||busy)return;show(s);if(el('remember').checked)try{localStorage.setItem('andy-pair-key',key)}catch(e){};}catch(e){if(key===current&&!busy){if(e.status===401){forget();message('Mã ghép nối không đúng hoặc đã đổi.');navigate('settings')}else fail(e);}}finally{refreshing=false}}
-function forget(){key='';el('key').value='';el('remember').checked=false;try{localStorage.removeItem('andy-pair-key')}catch(e){}fail(Error('Đã quên mã trên thiết bị này.'));}
+async function refresh(){if(!key||busy||refreshing||wifiSwitching)return;refreshing=true;const current=key,rev=commandRev;try{const s=await request('/api/status');if(key!==current||busy||rev!==commandRev)return;show(s);if(el('remember').checked)try{localStorage.setItem('andy-pair-key',key)}catch(e){};}catch(e){if(key===current&&!busy&&rev===commandRev){if(e.status===401){forget();message('Mã ghép nối không đúng hoặc đã đổi.');navigate('settings')}else fail(e);}}finally{refreshing=false}}
+function forget(){alarmDraft=false;commandRev++;key='';el('key').value='';el('remember').checked=false;try{localStorage.removeItem('andy-pair-key')}catch(e){}fail(Error('Đã quên mã trên thiết bị này.'));}
 async function wifiSetup(){if(!connected||busy||wifiSwitching)return;if(!confirm('Ngắt nguồn tải. Andy sẽ tắt tải và chuyển sang Wi-Fi cấu hình. Tiếp tục?'))return;busy=true;controls();try{await request('/api/command?op=wifi_setup','POST');wifiSwitching=true;fail(null);el('wifihelp').hidden=false;message('Kết nối Wi-Fi Xiaozhi rồi mở trang cấu hình.');navigate('settings')}catch(e){message(e.message)}finally{busy=false;controls()}}
 async function rotateKey(){if(!connected||busy)return;if(!confirm('Các thiết bị sẽ cần mã mới in trên Serial Monitor. Tiếp tục?'))return;busy=true;controls();try{await request('/api/command?op=rotate_key','POST');forget();message('Đã đổi mã. Đọc mã mới trong Serial Monitor.');navigate('settings')}catch(e){message(e.message)}finally{busy=false;controls()}}
-async function command(q){if(!connected||busy)return false;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));message('Đã nhận kết quả từ Andy.');return true;}catch(e){const m=e.message;try{show(await request('/api/status'));message(m)}catch(ex){fail(ex);message(m)}return false;}finally{busy=false;controls()}}
+async function command(q){if(!connected||busy)return false;commandRev++;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));message('Đã nhận kết quả từ Andy.');return true;}catch(e){const m=e.message;try{show(await request('/api/status'));message(m)}catch(ex){fail(ex);message(m)}return false;}finally{busy=false;controls()}}
 function renderHistory(){const root=el('historyList');root.replaceChildren();const list=connected?logs.filter(e=>filter==='all'||e.kind===filter):[];if(!list.length){const p=document.createElement('p');p.className='empty';p.textContent=connected?'Chưa có sự kiện phù hợp.':'Chưa kết nối.';root.append(p);return;}for(const e of list){const row=document.createElement('article');row.className='entry';const i=document.createElement('span');i.className='ico '+(e.kind==='flame'?'fire':'warn');i.textContent=e.kind==='flame'?'◉':'!';const content=document.createElement('div');content.className='entry-main';const h=document.createElement('h3');h.textContent=({flame:'Tín hiệu lửa kích hoạt',gas:'ADC gas vượt ngưỡng',gas_fault:'Lỗi đọc MQ-2'})[e.kind]||'Sự kiện mô hình';const p=document.createElement('p');p.textContent=e.kind==='flame'?'Mức DO: '+e.value:'ADC thô: '+e.value;const t=document.createElement('time');t.textContent=e.epoch>0?new Date(e.epoch*1000).toLocaleString('vi-VN'):'Sau khởi động '+e.uptime+' giây';content.append(h,p,t);row.append(i,content);root.append(row);}}
 function renderActivity(){
  const list=connected?activity:[],ok=list.filter(e=>e.ok===true).length;
@@ -1005,8 +1064,12 @@ el('arm').onclick=()=>command({op:'arm',state:el('polarity').value});
 el('disarm').onclick=()=>command({op:'disarm'});el('off').onclick=el('heroOff').onclick=el('homeAway').onclick=el('homeSleep').onclick=()=>command({op:'off'});
 el('fansOn').onclick=el('homeFans').onclick=()=>command({op:'fans',state:'on'});el('fansOff').onclick=()=>command({op:'fans',state:'off'});
 el('doorarm').onclick=()=>command({op:'door_arm'});el('doordisable').onclick=()=>command({op:'door_disable'});el('dooropen').onclick=()=>command({op:'door',state:'open'});el('doorclose').onclick=()=>command({op:'door',state:'closed'});
-el('alarmarm').onclick=()=>{const raw=el('gascfg').value.trim();if(raw&&(!/^\d+$/.test(raw)||Number(raw)<101||Number(raw)>4094)){message('Ngưỡng ADC không hợp lệ.');return;}command({op:'alarm_config',flame:el('flamecfg').value,gas:raw||'off'})};
-el('alarmoff').onclick=()=>command({op:'alarm_off'});el('beeptest').onclick=el('heroBeep').onclick=()=>command({op:'beep'});el('pumpdemo').onclick=()=>command({op:'pump_demo'});el('pumpcancel').onclick=()=>command({op:'pump_cancel'});
+for(const n of ['gascfg','flamecfg']){el(n).oninput=el(n).onchange=()=>{alarmDraft=true;controls()};}
+el('alarmreset').onclick=()=>{alarmDraft=false;syncAlarmSettings(state);controls()};
+el('alarmarm').onclick=async()=>{const raw=el('gascfg').value.trim();if(raw&&(!/^\d+$/.test(raw)||Number(raw)<101||Number(raw)>4094)){message('Ngưỡng ADC không hợp lệ.');return;}
+ if(await command({op:'alarm_config',flame:el('flamecfg').value,gas:raw||'off'})){alarmDraft=false;syncAlarmSettings(state);controls()}
+};
+el('alarmoff').onclick=()=>command({op:'alarm_off'});el('beeptest').onclick=el('heroBeep').onclick=()=>command({op:'beep'});el('pumpdemo').onclick=()=>command({op:'pump_demo'});el('pumpauto').onclick=()=>command({op:'pump_auto'});el('pumpcancel').onclick=()=>command({op:'pump_cancel'});
 $all('[data-dev]').forEach(b=>b.onclick=()=>command({op:'set',device:b.dataset.dev,state:b.dataset.state}));
 $all('[data-page]').forEach(b=>b.onclick=()=>navigate(b.dataset.page));el('toDevices').onclick=()=>navigate('devices');el('settingsShortcut').onclick=el('toAlarm').onclick=()=>navigate('settings');
 $all('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;$all('[data-filter]').forEach(x=>x.classList.toggle('selected',x===b));renderHistory()});
