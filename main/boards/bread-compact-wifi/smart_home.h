@@ -84,6 +84,44 @@ class SmartHomeController {
     size_t log_head_ = 0, log_count_ = 0;
     uint32_t history_rev_ = 0;
 
+    struct ActivityEvent {
+        std::string label, source, detail, batch;
+        bool ok=false; int64_t uptime=0, epoch=0;
+    };
+    std::array<ActivityEvent,32> activity_{};
+    size_t activity_head_=0, activity_count_=0;
+
+    static std::string JsonString(std::string_view value) {
+        std::string out="\"";
+        for(unsigned char c:value){
+            if(c=='"' || c=='\\') out+='\\';
+            out+=c<32?' ':static_cast<char>(c);
+        }
+        return out+"\"";
+    }
+    void RecordActivityLocked(const char* label,const char* source,bool ok,std::string detail={},const char* batch=""){
+        const auto wall=static_cast<int64_t>(std::time(nullptr));
+        activity_[activity_head_]={label,source,std::move(detail),batch,ok,esp_timer_get_time()/1000000,wall>1700000000?wall:0};
+        activity_head_=(activity_head_+1)%activity_.size();
+        if(activity_count_<activity_.size())++activity_count_;
+        ++history_rev_;
+    }
+    void RecordActivity(const char* label,const char* source,bool ok,std::string detail={},const char* batch=""){
+        std::lock_guard<std::mutex> lock(mutex_);
+        RecordActivityLocked(label,source,ok,std::move(detail),batch);
+    }
+    void ClearActivity(){
+        std::lock_guard<std::mutex> lock(mutex_);
+        for(auto& e:activity_) e=ActivityEvent{};
+        activity_head_=activity_count_=0; ++history_rev_;
+    }
+    static const char* DeviceLabel(std::string_view name,bool on){
+        if(name=="fan1")return on?"Bật quạt 1":"Tắt quạt 1";
+        if(name=="fan2")return on?"Bật quạt 2":"Tắt quạt 2";
+        if(name=="pump")return on?"Bật máy bơm":"Tắt máy bơm";
+        return "Thiết bị không hợp lệ";
+    }
+
     void RecordLocked(const char* kind, int value) {
         const auto wall = static_cast<int64_t>(std::time(nullptr));
         history_[log_head_] = {kind, value, esp_timer_get_time()/1000000, wall > 1700000000 ? wall : 0};
@@ -101,6 +139,15 @@ class SmartHomeController {
             snprintf(item,sizeof(item),"%s{\"kind\":\"%s\",\"value\":%d,\"uptime\":%lld,\"epoch\":%lld}",
                 i ? "," : "", e.kind,e.value,(long long)e.uptime,(long long)e.epoch);
             result += item;
+        }
+        result += "],\"activity\":[";
+        for(size_t i=0;i<activity_count_;++i){
+            const auto& a=activity_[(activity_head_+activity_.size()-1-i)%activity_.size()];
+            if(i)result+=',';
+            result += "{\"label\":"+JsonString(a.label)+",\"source\":"+JsonString(a.source)+
+                ",\"detail\":"+JsonString(a.detail)+",\"batch\":"+JsonString(a.batch)+
+                ",\"ok\":"+(a.ok?std::string("true"):std::string("false"))+
+                ",\"uptime\":"+std::to_string(a.uptime)+",\"epoch\":"+std::to_string(a.epoch)+"}";
         }
         return result + "]}";
     }
@@ -481,7 +528,10 @@ class SmartHomeController {
         if(!gas_before&&gas_alarm_) RecordLocked("gas",gas_sample);
         if(!fault_before&&gas_fault_) RecordLocked("gas_fault",gas_sample);
         const bool gas_block = gas_alarm_ || gas_fault_;
-        if(gas_block && armed_ && (on_[0]||on_[1]||on_[2])) AllOffLocked();
+        if(gas_block && armed_ && (on_[0]||on_[1]||on_[2])) {
+            bool ok=AllOffLocked();
+            if(!gas_before&&!fault_before) RecordActivityLocked("Tắt tải do tín hiệu gas","auto",ok,ok?"Đã gửi tín hiệu tắt":"Lỗi GPIO");
+        }
         const bool gas_healthy_now = gas_threshold_ >= 0 && GasValid(gas_sample) &&
             gas_sample < gas_threshold_ - gas_hysteresis_ && !gas_block;
         if (gas_block || buzzer_fault_ || !network_available_) pump_demo_armed_ = false;
@@ -495,6 +545,7 @@ class SmartHomeController {
                 auto_pump_running_ = true;
                 pump_deadline_ = now + demo_pump_us_;
                 ESP_LOGI(TAG, "Demo flame signal: pump ON for at most 5s");
+                RecordActivityLocked("Bật bơm thử tối đa 5 giây","auto",true,"Tín hiệu mô hình, chưa xác nhận bơm vật lý");
             }
         }
         if (buzzer_test_deadline_ && now >= buzzer_test_deadline_) buzzer_test_deadline_ = 0;
@@ -510,7 +561,7 @@ class SmartHomeController {
         std::lock_guard<std::mutex> lock(mutex_);
         if (armed_ && on_[2] && pump_deadline_ != 0 &&
             esp_timer_get_time() >= pump_deadline_) {
-            if (DriveLocked(2, false)) ESP_LOGI(TAG, "Pump timeout: output OFF");
+            if (DriveLocked(2, false)) { ESP_LOGI(TAG, "Pump timeout: output OFF"); RecordActivityLocked("Tự tắt máy bơm","auto",true,"Hết thời gian giới hạn"); }
             else ESP_LOGE(TAG, "Pump timeout: GPIO write failed");
         }
         if (door_deadline_ != 0 && esp_timer_get_time() >= door_deadline_) {
@@ -617,11 +668,12 @@ class SmartHomeController {
             "on=true bật, on=false tắt. Bơm giới hạn 30 giây. "
             "Không tự bật tải khi có tín hiệu gas/lửa. Chỉ xác nhận tín hiệu GPIO, không khẳng định tải đã hoạt động.",
             args, [this](const PropertyList& p) -> ToolResult {
-                return SetDevice(p["device"].value<std::string>(), p["on"].value<bool>());
+                auto name=p["device"].value<std::string>();bool on=p["on"].value<bool>();
+                auto r=SetDevice(name,on);RecordActivity(DeviceLabel(name,on),"andy",bool(r),r?"Đã gửi tín hiệu GPIO":r.error());return r;
             });
         mcp.AddTool("self.smarthome.all_off",
             "Tắt cả hai quạt và máy bơm khi người dùng yêu cầu.",
-            PropertyList(), [this](const PropertyList&) -> ToolResult { return AllOff(); });
+            PropertyList(), [this](const PropertyList&) -> ToolResult { auto r=AllOff();RecordActivity("Tắt tất cả tải","andy",bool(r),r?"Đã gửi tín hiệu GPIO":r.error());return r; });
         PropertyList door_args;
         door_args.AddProperty(Property("open", kPropertyTypeBoolean));
         mcp.AddTool("self.smarthome.set_door",
@@ -629,7 +681,7 @@ class SmartHomeController {
             "open=true là mở cửa, open=false là đóng cửa. Không tự mở, không tự đóng khi có gas/lửa. "
             "Chỉ xác nhận lệnh đã gửi, không có phản hồi vị trí. Không dùng cho cửa thật hoặc khóa an ninh.",
             door_args, [this](const PropertyList& p) -> ToolResult {
-                return SetDoor(p["open"].value<bool>());
+                bool open=p["open"].value<bool>();auto r=SetDoor(open);RecordActivity(open?"Mở cửa":"Đóng cửa","andy",bool(r),r?"Đã gửi tín hiệu PWM":r.error());return r;
             });
         mcp.AddTool("self.smarthome.status",
             "Đọc trạng thái lệnh relay, door_target (lệnh cuối cho servo, không phải vị trí thực), ADC thô MQ-2 (gas_raw 0..4095), mức DO cảm biến lửa "
@@ -679,7 +731,7 @@ class SmartHomeController {
     static esp_err_t Info(httpd_req_t* r) {
         auto& self = Self(r);
         return Reply(r, "200 OK", "application/json",
-            std::string("{\"product\":\"andy-home-v2\",\"ui_version\":3,\"id\":\"") + self.device_id_ +
+            std::string("{\"product\":\"andy-home-v2\",\"ui_version\":31,\"id\":\"") + self.device_id_ +
             "\",\"port\":8080}");
     }
 
@@ -700,12 +752,21 @@ class SmartHomeController {
         if (!self.Authorized(r)) return Unauthorized(r);
         if (r->content_len != 0)
             return Reply(r, "400 Bad Request", "text/plain", "Expected empty POST body.");
-        char query[120]{}, op[24]{}, device[16]{}, state[12]{};
+        char query[160]{}, op[24]{}, device[16]{}, state[12]{}, src[20]{}, batch[17]{};
         if (httpd_req_get_url_query_str(r, query, sizeof(query)) != ESP_OK ||
             httpd_query_key_value(query, "op", op, sizeof(op)) != ESP_OK) {
             return Reply(r, "400 Bad Request", "text/plain", "Missing or invalid command.");
         }
         std::string_view action(op);
+        httpd_req_get_hdr_value_str(r,"X-Andy-Source",src,sizeof(src));
+        const char* source=strcmp(src,"voice")==0?"voice":strcmp(src,"app")==0?"app":"web";
+        if(httpd_query_key_value(query,"batch",batch,sizeof(batch))!=ESP_OK)batch[0]=0;
+        for(char c:std::string_view(batch))if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))){batch[0]=0;break;}
+        auto logged=[&](const char* label,bool ok,const std::string& detail)->esp_err_t{
+            self.RecordActivity(label,source,ok,detail,batch);
+            return ok?Reply(r,"200 OK","application/json",self.Status()):
+                Reply(r,"409 Conflict","text/plain; charset=utf-8",detail);
+        };
         if (action == "wifi_setup") {
             if (!self.RequestWifiSetup()) return Reply(r, "409 Conflict", "text/plain; charset=utf-8",
                 "Không thể chuyển chế độ Wi-Fi; ngắt nguồn tải, kiểm tra lỗi và thử lại.");
@@ -716,29 +777,27 @@ class SmartHomeController {
                 "Không lưu được mã mới. Mã hiện tại vẫn được giữ.");
             return Reply(r, "200 OK", "application/json", "{\"rotated\":true}");
         }
+        if(action=="activity_clear"){self.ClearActivity();return Reply(r,"200 OK","application/json",self.Status());}
         if(action=="history_clear"){
             self.ClearHistory();
             return Reply(r,"200 OK","application/json",self.Status());
         }
         if(action=="disarm"){
-            if(!self.DisableRelays())return Reply(r,"409 Conflict","text/plain; charset=utf-8","Không lưu được khóa relay hoặc lỗi GPIO. Ngắt nguồn tải.");
-            return Reply(r,"200 OK","application/json",self.Status());
+            bool ok=self.DisableRelays();return logged("Khóa relay",ok,ok?"Đã khóa quyền điều khiển":"Không lưu được khóa relay hoặc lỗi GPIO. Ngắt nguồn tải.");
         }
         if(action=="fans"){
             if(httpd_query_key_value(query,"state",state,sizeof(state))!=ESP_OK ||
                 (strcmp(state,"on")!=0&&strcmp(state,"off")!=0))
                 return Reply(r,"400 Bad Request","text/plain","Invalid fan state.");
             auto result=self.SetFans(strcmp(state,"on")==0);
-            if(!result)return Reply(r,"409 Conflict","text/plain; charset=utf-8",result.error());
-            return Reply(r,"200 OK","application/json",self.Status());
+            return logged(strcmp(state,"on")==0?"Bật hai quạt":"Tắt hai quạt",bool(result),result?"Đã gửi tín hiệu GPIO":result.error());
         }
         if (action == "arm") {
             if (httpd_query_key_value(query, "state", state, sizeof(state)) != ESP_OK ||
                 (strcmp(state, "low") != 0 && strcmp(state, "high") != 0))
                 return Reply(r, "400 Bad Request", "text/plain", "Choose low or high.");
-            return self.Arm(strcmp(state, "low") == 0)
-                ? Reply(r, "200 OK", "application/json", self.Status())
-                : Reply(r, "409 Conflict", "text/plain; charset=utf-8", "Không thể cấp quyền hoặc đã cấp quyền. Khởi động lại để đổi mức kích.");
+            bool ok=self.Arm(strcmp(state,"low")==0);
+            return logged("Cấp quyền relay",ok,ok?"Đã nhận cấu hình":"Không thể cấp quyền hoặc đã cấp quyền. Khởi động lại để đổi mức kích.");
         }
         if (action == "alarm_config") {
             char flame_arg[8]{}, gas_arg[12]{};
@@ -758,14 +817,14 @@ class SmartHomeController {
                 threshold = static_cast<int>(n);
             }
             auto result = self.ConfigureAlarm(flame, threshold);
-            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+            return logged("Cấu hình cảnh báo",bool(result),result?"Đã nhận cấu hình":result.error());
         } else if (action == "alarm_off" || action == "beep" || action == "pump_demo" || action == "pump_cancel") {
             auto result = action == "alarm_off" ? self.DisableAlarm() : action == "beep" ? self.TestBuzzer() :
                           action == "pump_demo" ? self.ArmPumpDemo() : self.CancelPumpDemo();
-            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+            const char* label=action=="alarm_off"?"Tắt giám sát":action=="beep"?"Thử còi":action=="pump_demo"?"Cho phép thử bơm":"Hủy thử bơm";
+            return logged(label,bool(result),result?"ESP32 đã nhận lệnh":result.error());
         } else if (action == "door_arm") {
-            if (!self.ArmDoor()) return Reply(r, "409 Conflict", "text/plain; charset=utf-8",
-                "Không thể cấp quyền servo. Kiểm tra nguồn, mạng và trạng thái.");
+            bool ok=self.ArmDoor();return logged("Cấp quyền servo",ok,ok?"Đã cấp quyền":"Không thể cấp quyền servo. Kiểm tra nguồn, mạng và trạng thái.");
         } else if (action == "door_disable") {
             bool ok;
             {
@@ -773,24 +832,23 @@ class SmartHomeController {
                 ok = self.StopDoorLocked(true);
                 self.saved_door_=false; if(!self.SaveProfileLocked())ok=false;
             }
-            if (!ok) return Reply(r, "409 Conflict", "text/plain; charset=utf-8",
-                "Lỗi ngắt PWM. Ngắt nguồn servo và khởi động lại.");
+            return logged("Khóa servo",ok,ok?"Đã khóa servo":"Lỗi ngắt PWM. Ngắt nguồn servo và khởi động lại.");
         } else if (action == "door") {
             if (httpd_query_key_value(query, "state", state, sizeof(state)) != ESP_OK ||
                 (strcmp(state, "open") != 0 && strcmp(state, "closed") != 0))
                 return Reply(r, "400 Bad Request", "text/plain", "Invalid door position.");
             auto result = self.SetDoor(strcmp(state, "open") == 0);
-            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+            return logged(strcmp(state,"open")==0?"Mở cửa":"Đóng cửa",bool(result),result?"Đã gửi tín hiệu PWM":result.error());
         } else if (action == "off") {
             auto result = self.AllOff();
-            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+            return logged("Tắt tất cả tải",bool(result),result?"Đã gửi tín hiệu GPIO":result.error());
         } else if (action == "set") {
             if (httpd_query_key_value(query, "device", device, sizeof(device)) != ESP_OK ||
                 httpd_query_key_value(query, "state", state, sizeof(state)) != ESP_OK ||
                 (strcmp(state, "on") != 0 && strcmp(state, "off") != 0))
                 return Reply(r, "400 Bad Request", "text/plain", "Invalid device or state.");
             auto result = self.SetDevice(device, strcmp(state, "on") == 0);
-            if (!result) return Reply(r, "409 Conflict", "text/plain; charset=utf-8", result.error());
+            return logged(DeviceLabel(device,strcmp(state,"on")==0),bool(result),result?"Đã gửi tín hiệu GPIO":result.error());
         } else {
             return Reply(r, "400 Bad Request", "text/plain", "Unknown command.");
         }
@@ -799,14 +857,15 @@ class SmartHomeController {
 
     static constexpr const char* kPage = R"HTML(<!doctype html>
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Andy Home · V3</title>
+<title>Andy Home · V3.1</title>
 <style>
 :root{color-scheme:dark;--bg:#09131f;--panel:#142335;--panel2:#101c2b;--ink:#f4f7fd;--muted:#a1b2c6;--line:#2b3e54;--accent:#5de2d1;--blue:#72b9ff;--red:#ff8389;--amber:#f6c374;--nav:#101c2b;--shadow:0 16px 36px #0003;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
 :root.light{color-scheme:light;--bg:#f1f6fa;--panel:#fff;--panel2:#e6eef5;--ink:#10273a;--muted:#536b80;--line:#d4e0e9;--accent:#007c71;--blue:#1464a6;--red:#af253e;--amber:#885700;--nav:#fff;--shadow:0 12px 30px #26496610}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}[hidden]{display:none!important}button,input,select{font:inherit;color:inherit}button{cursor:pointer;min-height:43px;border:1px solid var(--line);border-radius:12px;background:var(--panel2);padding:10px 14px;font-weight:650}button:disabled{opacity:.36;cursor:not-allowed}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-offset:2px}button.primary{background:var(--accent);color:var(--bg);border-color:transparent}button.outline{color:var(--accent)}button.danger{color:var(--red)}button.small{min-height:38px;padding:7px 12px;font-size:13px}input:not([type=checkbox]),select{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;max-width:100%;min-height:44px}input[type=password],input[type=number]{width:100%}input[type=checkbox]{accent-color:var(--accent);width:18px;height:18px;vertical-align:middle;margin:0 8px 0 0;flex-shrink:0}label.check{display:flex;align-items:flex-start;font-size:13px;color:var(--muted);gap:3px;margin:12px 0}p{margin:6px 0;color:var(--muted)}h1,h2,h3{margin:0;line-height:1.25}h1{font-size:clamp(26px,4vw,37px);letter-spacing:-.05em}h2{font-size:20px;letter-spacing:-.025em}h3{font-size:16px}a{color:var(--accent)}.shell{max-width:1160px;margin:auto;padding:22px 18px 110px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 22px}.brand{display:flex;align-items:center;gap:10px}.mark{width:40px;height:40px;border-radius:13px;background:var(--accent);color:var(--bg);display:grid;place-items:center;font-size:23px;font-weight:900}.brand b{font-size:15px;letter-spacing:.01em}.brand small{display:block;color:var(--muted);font-size:12px}.pill{border:1px solid var(--line);border-radius:999px;padding:7px 10px;white-space:nowrap;color:var(--muted);font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px;background:var(--panel2)}.pill:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}.pill.online{color:var(--accent)}.heading{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin:20px 0 15px}.heading p{margin-bottom:0}.date{font-size:13px;color:var(--muted)}.hero{position:relative;overflow:hidden;border-radius:24px;padding:24px;background:linear-gradient(125deg,#123d4a,#1b2b46);color:#f6ffff;box-shadow:var(--shadow);border:1px solid #346578}.hero.alert{background:linear-gradient(125deg,#6b243c,#421d2b);border-color:#a54450}.hero.offline{background:linear-gradient(125deg,#243448,#192536);border-color:#415269}.hero .sup{font-size:12px;font-weight:700;color:#c1dce3;display:flex;align-items:center;gap:8px}.hero h2{font-size:25px;margin:8px 0;max-width:520px}.hero p{color:#cddde7;max-width:560px}.hero-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:19px}.hero-grid>div{background:#07122145;border:1px solid #ffffff19;padding:10px;border-radius:12px;min-width:0}.hero-grid span{font-size:11px;color:#c3d1de;display:block}.hero-grid strong{font-size:14px;overflow-wrap:anywhere;display:block;margin-top:4px}.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.hero .actions{margin-top:14px}.hero button{background:#0c192c99;color:#e0ffff;border-color:#ffffff36}.section-title{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:24px 0 12px}.section-title span{font-size:12px;color:var(--accent)}.quick{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.quick button{text-align:left;padding:14px;min-height:74px;background:var(--panel);box-shadow:var(--shadow)}.quick small{display:block;font-size:11px;font-weight:400;color:var(--muted);margin-top:4px}.ico{display:inline-grid;place-items:center;width:40px;height:40px;border-radius:13px;background:var(--panel2);color:var(--blue);font-size:21px;margin-bottom:12px;flex-shrink:0}.ico.warn{color:var(--amber)}.ico.fire{color:var(--red)}.ico.good{color:var(--accent)}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.card{background:var(--panel);border:1px solid var(--line);padding:18px;border-radius:19px;box-shadow:var(--shadow);min-width:0}.sensor-head{display:flex;gap:12px;align-items:center}.sensor-head .ico{margin:0}.value{font-size:31px;letter-spacing:-.06em;font-weight:750;margin:14px 0 4px;color:var(--accent)}.value small{font-size:12px;color:var(--muted);letter-spacing:0;font-weight:500}.meter{height:8px;margin:13px 0 6px;background:var(--panel2);border-radius:20px;overflow:hidden}.meter i{display:block;height:100%;border-radius:20px;background:var(--amber);width:0;transition:width .25s}.muted{font-size:12px;color:var(--muted)}.card.warn{border-color:var(--red)}.device .device-head{display:flex;justify-content:space-between;align-items:flex-start}.device .state{font-size:17px;font-weight:750;margin:6px 0 13px;overflow-wrap:anywhere;color:var(--accent)}.state.off{color:var(--muted)}.device .actions{display:grid;grid-template-columns:1fr 1fr}.device .actions button{width:100%;min-width:0;padding:10px 7px}.device{min-height:168px}.device.active{border-color:var(--accent)}.device.active .ico{color:var(--accent)}.setup-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.setup-grid .card h2{margin-bottom:10px}.setup-grid .card label:not(.check){display:block;color:var(--muted);margin:10px 0 5px;font-size:13px}.setup-grid .card .actions{margin-top:12px}.setup-grid .card .muted{margin:9px 0}.log{display:grid;gap:10px;margin-top:14px}.log .entry{display:flex;gap:13px;align-items:center;background:var(--panel);border:1px solid var(--line);padding:15px;border-radius:15px}.log .entry .ico{margin:0}.entry-main{min-width:0;flex:1}.entry time{display:block;font-size:12px;color:var(--muted);margin-top:4px}.chips{display:flex;gap:8px;flex-wrap:wrap}.chips button.selected{border-color:var(--accent);color:var(--accent)}.statusbox{position:fixed;z-index:4;left:50%;transform:translateX(-50%);bottom:83px;width:min(calc(100% - 32px),600px);border:1px solid var(--line);background:var(--panel);padding:12px 15px;border-radius:13px;box-shadow:var(--shadow);font-size:13px;overflow-wrap:anywhere}.statusbox:empty{display:none}nav{position:fixed;bottom:0;left:0;right:0;background:var(--nav);border-top:1px solid var(--line);z-index:5;padding:8px 10px calc(8px + env(safe-area-inset-bottom));display:flex;justify-content:center;gap:8px}nav button{min-height:55px;background:none;border:0;color:var(--muted);width:100%;max-width:205px;padding:5px 3px;display:grid;justify-items:center;gap:1px;font-size:12px;font-weight:600}nav button strong{font-size:21px;line-height:1.15}nav button.selected{color:var(--accent);background:var(--panel);border-radius:14px}.empty{padding:20px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:15px}.details{margin:8px 0}.details summary{cursor:pointer;color:var(--muted);font-size:13px}.details[open] summary{margin-bottom:10px}#setupPrompt{color:var(--amber);margin:12px 0;font-size:13px}#wifihelp{border-left:3px solid var(--accent);padding-left:10px}#profilewarn{color:var(--amber)}.dot{display:block;width:10px;height:10px;border-radius:50%;background:var(--muted);margin:6px}
 @media(min-width:820px){.shell{padding:30px 34px 110px}.home-layout{display:grid;grid-template-columns:1.1fr 1fr;gap:24px;align-items:start}.home-layout .section-title:first-child{margin-top:0}.devices{grid-template-columns:repeat(4,minmax(0,1fr))}.card{padding:20px}.hero{padding:28px}.top{margin-bottom:32px}}@media(max-width:500px){.shell{padding:16px 14px 105px}.hero{padding:18px}.hero h2{font-size:22px}.grid.sensors,.setup-grid{grid-template-columns:1fr}.quick{gap:7px}.quick button{padding:11px 8px;font-size:13px}.card{padding:15px}.hero-grid>div{padding:8px}.hero-grid strong{font-size:12px}.device .state{font-size:15px}.statusbox{bottom:77px}}
+.activity-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}.activity-stats .card{padding:14px}.activity-stats strong{display:block;font-size:25px;margin-top:5px}.ok-color{color:var(--accent)}.bad-color{color:var(--red)}.activity-status{border-radius:999px;padding:5px 9px;border:1px solid var(--line);font-size:12px;white-space:nowrap;font-weight:700}.activity-status.ok{color:var(--accent)}.activity-status.bad{color:var(--red)}.activity-row{align-items:flex-start!important}.activity-row h3{overflow-wrap:anywhere}.activity-row p{overflow-wrap:anywhere}.activity-row .entry-main{flex:1}.activity-head{display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap}.activity-row .ico{flex-shrink:0}.nav-mini{font-size:11px!important}@media(max-width:380px){nav{gap:2px;padding-left:3px;padding-right:3px}nav button{font-size:10px}.activity-row{padding:12px!important}.activity-stats .card{padding:10px}.activity-status{font-size:11px}}
 </style></head><body><main class="shell">
-<header class="top"><div class="brand"><div class="mark">A</div><div><b>Andy Home</b><small>ESP32-S3 · V3</small></div></div><span id="connection" class="pill">Chưa kết nối</span></header>
+<header class="top"><div class="brand"><div class="mark">A</div><div><b>Andy Home</b><small>ESP32-S3 · V3.1</small></div></div><span id="connection" class="pill">Chưa kết nối</span></header>
 <div id="home" class="view">
 <div class="heading"><div><p id="date" class="date"></p><h1 id="greeting">Ngôi nhà của bạn</h1></div><button id="settingsShortcut" class="small">Cài đặt</button></div>
 <div class="home-layout"><div>
@@ -818,7 +877,7 @@ class SmartHomeController {
 <article class="card" id="gasCard"><div class="sensor-head"><span class="ico warn">≈</span><div><h3>MQ-2 · Khí gas</h3><p class="muted" id="gasLabel">ADC thô, chưa hiệu chuẩn</p></div></div><div class="value"><span id="gas">—</span></div><div class="meter"><i id="gasBar"></i></div><p class="muted" id="gasLimit">Chưa đặt ngưỡng</p></article>
 <article class="card" id="flameCard"><div class="sensor-head"><span class="ico fire">◉</span><div><h3>Cảm biến lửa</h3><p class="muted" id="flameLabel">Tín hiệu số · GPIO2</p></div></div><div class="value" id="flame">—</div><p class="muted" id="flamePolarity">Chưa xác minh mức kích</p></article>
 </div><p class="muted">Đây là mô hình học tập, không phải hệ báo cháy/gas đạt chuẩn. ADC không phải ppm.</p>
-<div class="section-title"><h2>Thiết bị</h2><button id="toDevices" class="small outline">Điều khiển</button></div><div class="grid" id="summaryGrid"><article class="card"><h3>Hai quạt</h3><div class="value" id="fanCount">—</div><p class="muted">Lệnh đã gửi</p></article><article class="card"><h3>Máy bơm</h3><div class="value" id="pumpSummary">—</div><p class="muted">Tự ngắt ≤30 giây</p></article></div></div></div></div>
+<div class="section-title"><h2>Thiết bị</h2><button id="toDevices" class="small outline">Điều khiển</button></div><div class="grid" id="summaryGrid"><article class="card"><h3>Hai quạt</h3><div class="value" id="fanCount">—</div><p class="muted">Lệnh đã gửi</p></article><article class="card"><h3>Máy bơm</h3><div class="value" id="pumpSummary">—</div><p class="muted">Tự ngắt ≤30 giây</p></article></div></div></div><div class="section-title"><h2>Hoạt động gần đây</h2><button id="toActivity" class="small outline">Xem tất cả</button></div><div id="recentActivity" class="log"><p class="empty">Chưa kết nối.</p></div></div>
 <div id="devices" class="view" hidden>
 <div class="heading"><div><h1>Thiết bị</h1><p>Điều khiển trực tiếp · GPIO</p></div></div>
 <div class="actions"><button id="fansOn" class="outline" disabled>Bật hai quạt</button><button id="fansOff" disabled>Tắt hai quạt</button><button id="off" class="danger" disabled>Tắt tất cả tải</button></div>
@@ -835,6 +894,13 @@ class SmartHomeController {
 <div class="heading"><div><h1>Nhật ký cảnh báo</h1><p>32 sự kiện gần nhất trên ESP32</p></div><button id="clearHistory" class="small danger" disabled>Xóa</button></div>
 <div class="card"><h3 id="alertstate">Chưa kết nối</h3><p id="alarmstatus">—</p><div class="actions"><button id="beeptest" disabled>Thử còi 2 giây</button><button id="toAlarm" class="outline">Cài đặt giám sát</button></div></div>
 <div class="section-title"><h2>Sự kiện</h2></div><div class="chips" id="filters"><button data-filter="all" class="selected">Tất cả</button><button data-filter="flame">Lửa</button><button data-filter="gas">Gas</button><button data-filter="gas_fault">Lỗi ADC</button></div><div id="historyList" class="log"><p class="empty">Chưa kết nối.</p></div><p class="muted">Nhật ký đồng bộ giữa các máy đang kết nối, được làm mới khi ESP32 khởi động lại. Không phải hồ sơ an toàn.</p></div>
+<div id="activity" class="view" hidden>
+<div class="heading"><div><h1>Hoạt động</h1><p>Lệnh đã xử lý trên ESP32 · đồng bộ trực tiếp</p></div><button id="clearActivity" class="small danger" disabled>Xóa</button></div>
+<div class="activity-stats"><article class="card"><p class="muted">Gần nhất</p><strong id="actTotal">—</strong></article><article class="card"><p class="muted">Đã nhận</p><strong class="ok-color" id="actOk">—</strong></article><article class="card"><p class="muted">Từ chối</p><strong class="bad-color" id="actBad">—</strong></article></div>
+<div class="section-title"><h2>Nhật ký thực thi</h2><span id="actLive">Chưa kết nối</span></div>
+<div class="chips"><button data-act-filter="all" class="selected">Tất cả</button><button data-act-filter="voice">Giọng nói</button><button data-act-filter="web">Web</button><button data-act-filter="app">App</button><button data-act-filter="andy">Andy</button><button data-act-filter="auto">Tự động</button><button data-act-filter="failed">Từ chối</button></div>
+<div id="activityList" class="log"><p class="empty">Chưa kết nối.</p></div>
+<p class="muted">Lưu tối đa 32 lệnh trên RAM ESP32, mất khi khởi động lại. Đã nhận là kết quả thực thi phía ESP32, không xác nhận tải vận hành vật lý. Các lệnh chưa gửi hoặc mất mạng chỉ hiển thị trên thiết bị gửi.</p></div>
 <div id="settings" class="view" hidden>
 <div class="heading"><div><h1>Cài đặt</h1><p>Mạng, phần cứng và cảnh báo</p></div></div>
 <div class="setup-grid">
@@ -843,17 +909,17 @@ class SmartHomeController {
 <article class="card"><h2>Servo SG90</h2><p id="dooraccess">—</p><p class="muted">GPIO12 · nguồn 5V riêng, GND chung. Chỉ dùng cho cửa mô hình. PWM khoảng 1,2s; không xác nhận vị trí thật. Không tự mở khi khởi động.</p><label class="check"><input type="checkbox" id="doorverified">Đã kiểm tra servo không tải, nguồn và hành trình.</label><div class="actions"><button id="doorarm" class="primary" disabled>Lưu & bật quyền</button><button id="doordisable" class="danger" disabled>Khóa servo</button></div></article>
 <article class="card" id="alarmSetup"><h2>Giám sát · GPIO11</h2><p id="alertSetupStatus">—</p><label for="flamecfg">Mức kích DO lửa đã xác minh</label><select id="flamecfg"><option value="off">Tắt / chưa xác minh</option><option value="low">LOW (0)</option><option value="high">HIGH (1)</option></select><label for="gascfg">Ngưỡng ADC thử MQ-2 (101–4094)</label><input id="gascfg" type="number" min="101" max="4094" step="1" placeholder="Bỏ trống = tắt"><p class="muted">Nền phải hợp lệ, thấp hơn ngưỡng ít nhất 100. Không dùng giá trị ppm giả. Chỉ thử tín hiệu mô phỏng.</p><label class="check"><input type="checkbox" id="alarmverified">Đã kiểm tra driver còi HIGH, cảm biến và nguồn.</label><div class="actions"><button id="alarmarm" class="primary" disabled>Lưu & bật giám sát</button><button id="alarmoff" class="danger" disabled>Tắt giám sát</button></div></article>
 <article class="card"><h2>Giao diện</h2><p>Chọn kiểu hiển thị trên thiết bị này.</p><div class="chips"><button id="darkTheme" class="selected">Tối</button><button id="lightTheme">Sáng</button></div></article>
-<article class="card"><h2>Hệ thống</h2><p>Andy V3 · ESP32-S3 N16R8</p><p>Đồng bộ LAN · cùng Wi-Fi</p><p class="muted">Hai quạt, bơm DC, cửa SG90, MQ-2, DO lửa và còi. Không thêm chân hoặc thiết bị giả.</p><p id="profilewarn" hidden>Không lưu được cấu hình. Kiểm tra lại sau khi khởi động.</p></article>
+<article class="card"><h2>Hệ thống</h2><p>Andy V3.1 · ESP32-S3 N16R8</p><p>Đồng bộ LAN · cùng Wi-Fi</p><p class="muted">Hai quạt, bơm DC, cửa SG90, MQ-2, DO lửa và còi. Không thêm chân hoặc thiết bị giả.</p><p id="profilewarn" hidden>Không lưu được cấu hình. Kiểm tra lại sau khi khởi động.</p></article>
 </div></div>
 <div id="message" class="statusbox" role="status" aria-live="polite"></div>
-</main><nav aria-label="Điều hướng"><button data-page="home" class="selected"><strong>⌂</strong>Trang chủ</button><button data-page="devices"><strong>▦</strong>Thiết bị</button><button data-page="alerts"><strong>♧</strong>Cảnh báo</button><button data-page="settings"><strong>⚙</strong>Cài đặt</button></nav>
+</main><nav aria-label="Điều hướng"><button data-page="home" class="selected"><strong>⌂</strong>Trang chủ</button><button data-page="devices"><strong>▦</strong>Thiết bị</button><button data-page="alerts"><strong>♧</strong>Cảnh báo</button><button data-page="activity" class="nav-mini"><strong>≡</strong>Hoạt động</button><button data-page="settings"><strong>⚙</strong>Cài đặt</button></nav>
 <script>
 const el=id=>document.getElementById(id);
-let key='',connected=false,busy=false,refreshing=false,wifiSwitching=false,state=null,page='home',filter='all',logs=[],historyRev=-1,historyBusy=false,lastMessage=0;
+let key='',connected=false,busy=false,refreshing=false,wifiSwitching=false,state=null,page='home',filter='all',logs=[],activity=[],actFilter='all',historyRev=-1,historyBusy=false,lastMessage=0;
 const $all=s=>Array.from(document.querySelectorAll(s));
 const text=(id,value)=>{el(id).textContent=value};
 function message(s){text('message',s);lastMessage=Date.now();}
-function navigate(next){page=next;for(const n of ['home','devices','alerts','settings'])el(n).hidden=n!==page;$all('[data-page]').forEach(b=>b.classList.toggle('selected',b.dataset.page===page));window.scrollTo(0,0);if(page==='alerts')loadHistory(true);}
+function navigate(next){page=next;for(const n of ['home','devices','alerts','activity','settings'])el(n).hidden=n!==page;$all('[data-page]').forEach(b=>b.classList.toggle('selected',b.dataset.page===page));window.scrollTo(0,0);if(['home','alerts','activity'].includes(page))loadHistory(true);}
 function theme(light){document.documentElement.classList.toggle('light',light);el('lightTheme').classList.toggle('selected',light);el('darkTheme').classList.toggle('selected',!light);try{localStorage.setItem('andy-theme',light?'light':'dark')}catch(e){}}
 function controls(){
   const s=state||{}, lock=busy||!connected||wifiSwitching, gasBlock=s.gas_alarm||s.gas_fault;const armed=!!s.armed,door=!!s.door_armed,alarm=!!s.alarm_armed;
@@ -870,9 +936,9 @@ function controls(){
   el('beeptest').disabled=el('heroBeep').disabled=lock||!alarm||s.buzzer_fault;
   el('pumpdemo').disabled=lock||!armed||!alarm||s.gas_threshold<0||s.flame_active<0||gasBlock||s.flame_alarm||s.buzzer_fault||s.pump_demo_armed||s.auto_pump_running||!el('pumpverified').checked;
   el('pumpcancel').disabled=lock||(!s.pump_demo_armed&&!s.auto_pump_running);
-  el('wifisetup').disabled=el('rotatekey').disabled=el('clearHistory').disabled=lock;
+  el('wifisetup').disabled=el('rotatekey').disabled=el('clearHistory').disabled=el('clearActivity').disabled=lock;
 }
-async function request(path,method='GET'){const r=await fetch(path,{method,headers:{'X-Andy-Key':key},cache:'no-store'});if(!r.ok){const e=Error(await r.text());e.status=r.status;throw e;}return r.json();}
+async function request(path,method='GET'){const r=await fetch(path,{method,headers:{'X-Andy-Key':key,'X-Andy-Source':typeof navigator!=='undefined'&&navigator.userAgent.includes('AndyAndroid/')?'app':'web'},cache:'no-store'});if(!r.ok){const e=Error(await r.text());e.status=r.status;throw e;}return r.json();}
 function show(s){
   state=s;connected=true;
   text('connection','Đã kết nối');el('connection').classList.toggle('online',true);text('access','Đã kết nối');
@@ -898,17 +964,39 @@ function show(s){
   text('dooraccess',s.door_fault?'Lỗi servo · cần reset an toàn':s.door_armed?'Đã cấp quyền servo':'Servo chưa cấp quyền');
   text('doorstate',(s.door_target==='open'?'Lệnh MỞ':s.door_target==='closed'?'Lệnh ĐÓNG':'Chưa có lệnh')+(s.door_pulsing?' · PWM':''));
   el('carddoor').classList.toggle('active',s.door_target==='open');el('setupPrompt').hidden=!!s.armed&&!!s.alarm_armed;el('profilewarn').hidden=s.profile_ok!==false;
-  if(s.history_rev!==historyRev&&page==='alerts')loadHistory(false);
+  if(s.history_rev!==historyRev&&['home','alerts','activity'].includes(page))loadHistory(false);
   controls();
 }
-function fail(e){connected=false;state=null;text('connection','Mất kết nối');el('connection').classList.toggle('online',false);text('access','Mất kết nối / chưa xác thực');el('hero').classList.toggle('offline',true);el('hero').classList.toggle('alert',false);text('heroCaption','NGOẠI TUYẾN');text('heroTitle','Không có dữ liệu trực tiếp');text('heroText','Kiểm tra Wi-Fi hoặc ghép nối lại.');for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess','alarmstatus','alertstate','pumpdemostate','heroGas','heroFlame','heroMonitor','fanCount','pumpSummary','relaystate','alertSetupStatus','gasLabel','flameLabel','gasLimit','flamePolarity'])text(n,'—');el('gasBar').style.width='0%';for(const n of ['gasCard','flameCard'])el(n).classList.toggle('warn',false);for(const n of ['cardfan1','cardfan2','cardpump','carddoor'])el(n).classList.toggle('active',false);logs=[];historyRev=-1;renderHistory();controls();if(e)message(e.message);}
+function fail(e){connected=false;state=null;text('connection','Mất kết nối');el('connection').classList.toggle('online',false);text('access','Mất kết nối / chưa xác thực');el('hero').classList.toggle('offline',true);el('hero').classList.toggle('alert',false);text('heroCaption','NGOẠI TUYẾN');text('heroTitle','Không có dữ liệu trực tiếp');text('heroText','Kiểm tra Wi-Fi hoặc ghép nối lại.');for(const n of ['fan1','fan2','pump','gas','flame','doorstate','dooraccess','alarmstatus','alertstate','pumpdemostate','heroGas','heroFlame','heroMonitor','fanCount','pumpSummary','relaystate','alertSetupStatus','gasLabel','flameLabel','gasLimit','flamePolarity'])text(n,'—');el('gasBar').style.width='0%';for(const n of ['gasCard','flameCard'])el(n).classList.toggle('warn',false);for(const n of ['cardfan1','cardfan2','cardpump','carddoor'])el(n).classList.toggle('active',false);logs=[];activity=[];historyRev=-1;renderHistory();renderActivity();controls();if(e)message(e.message);}
 async function refresh(){if(!key||busy||refreshing||wifiSwitching)return;refreshing=true;const current=key;try{const s=await request('/api/status');if(key!==current||busy)return;show(s);if(el('remember').checked)try{localStorage.setItem('andy-pair-key',key)}catch(e){};}catch(e){if(key===current&&!busy){if(e.status===401){forget();message('Mã ghép nối không đúng hoặc đã đổi.');navigate('settings')}else fail(e);}}finally{refreshing=false}}
 function forget(){key='';el('key').value='';el('remember').checked=false;try{localStorage.removeItem('andy-pair-key')}catch(e){}fail(Error('Đã quên mã trên thiết bị này.'));}
 async function wifiSetup(){if(!connected||busy||wifiSwitching)return;if(!confirm('Ngắt nguồn tải. Andy sẽ tắt tải và chuyển sang Wi-Fi cấu hình. Tiếp tục?'))return;busy=true;controls();try{await request('/api/command?op=wifi_setup','POST');wifiSwitching=true;fail(null);el('wifihelp').hidden=false;message('Kết nối Wi-Fi Xiaozhi rồi mở trang cấu hình.');navigate('settings')}catch(e){message(e.message)}finally{busy=false;controls()}}
 async function rotateKey(){if(!connected||busy)return;if(!confirm('Các thiết bị sẽ cần mã mới in trên Serial Monitor. Tiếp tục?'))return;busy=true;controls();try{await request('/api/command?op=rotate_key','POST');forget();message('Đã đổi mã. Đọc mã mới trong Serial Monitor.');navigate('settings')}catch(e){message(e.message)}finally{busy=false;controls()}}
 async function command(q){if(!connected||busy)return false;busy=true;controls();try{show(await request('/api/command?'+new URLSearchParams(q),'POST'));message('Đã nhận kết quả từ Andy.');return true;}catch(e){const m=e.message;try{show(await request('/api/status'));message(m)}catch(ex){fail(ex);message(m)}return false;}finally{busy=false;controls()}}
 function renderHistory(){const root=el('historyList');root.replaceChildren();const list=connected?logs.filter(e=>filter==='all'||e.kind===filter):[];if(!list.length){const p=document.createElement('p');p.className='empty';p.textContent=connected?'Chưa có sự kiện phù hợp.':'Chưa kết nối.';root.append(p);return;}for(const e of list){const row=document.createElement('article');row.className='entry';const i=document.createElement('span');i.className='ico '+(e.kind==='flame'?'fire':'warn');i.textContent=e.kind==='flame'?'◉':'!';const content=document.createElement('div');content.className='entry-main';const h=document.createElement('h3');h.textContent=({flame:'Tín hiệu lửa kích hoạt',gas:'ADC gas vượt ngưỡng',gas_fault:'Lỗi đọc MQ-2'})[e.kind]||'Sự kiện mô hình';const p=document.createElement('p');p.textContent=e.kind==='flame'?'Mức DO: '+e.value:'ADC thô: '+e.value;const t=document.createElement('time');t.textContent=e.epoch>0?new Date(e.epoch*1000).toLocaleString('vi-VN'):'Sau khởi động '+e.uptime+' giây';content.append(h,p,t);row.append(i,content);root.append(row);}}
-async function loadHistory(force){if(!connected||historyBusy||(!force&&state&&state.history_rev===historyRev))return;historyBusy=true;const current=key,rev=state?.history_rev;try{const data=await request('/api/history');if(key===current&&connected){logs=Array.isArray(data.events)?data.events:[];historyRev=rev;renderHistory()}}catch(e){if(key===current)message('Không đọc được nhật ký: '+e.message)}finally{historyBusy=false}}
+function renderActivity(){
+ const list=connected?activity:[],ok=list.filter(e=>e.ok===true).length;
+ text('actTotal',connected?list.length:'—');text('actOk',connected?ok:'—');text('actBad',connected?list.length-ok:'—');text('actLive',connected?'Đồng bộ ESP32':'Chưa kết nối');
+ const sources={voice:'Giọng nói điện thoại',web:'Web',app:'App điện thoại',andy:'Trợ lý Andy',auto:'Tự động'};
+ function fill(root,rows){
+   root.replaceChildren();
+   if(!rows.length){const p=document.createElement('p');p.className='empty';p.textContent=connected?'Chưa có lệnh phù hợp.':'Chưa kết nối.';root.append(p);return;}
+   for(const e of rows){
+     const row=document.createElement('article');row.className='entry activity-row';
+     const ico=document.createElement('span');ico.className='ico '+(e.ok?'good':'fire');ico.textContent=e.ok?'✓':'×';
+     const main=document.createElement('div');main.className='entry-main';
+     const head=document.createElement('div');head.className='activity-head';
+     const title=document.createElement('h3');title.textContent=e.label||'Lệnh';
+     const badge=document.createElement('span');badge.className='activity-status '+(e.ok?'ok':'bad');badge.textContent=e.ok?'Đã nhận':'Từ chối';head.append(title,badge);
+     const info=document.createElement('p');info.textContent=e.detail||'';
+     const tm=document.createElement('time');tm.textContent=(sources[e.source]||'ESP32')+' · '+(e.epoch>0?new Date(e.epoch*1000).toLocaleString('vi-VN'):'Sau khởi động '+e.uptime+' giây')+(e.batch?' · Nhóm '+e.batch.slice(-4):'');
+     main.append(head,info,tm);row.append(ico,main);root.append(row);
+   }
+ }
+ fill(el('recentActivity'),list.slice(0,3));
+ fill(el('activityList'),list.filter(e=>actFilter==='all'||(actFilter==='failed'?!e.ok:e.source===actFilter)));
+}
+async function loadHistory(force){if(!connected||historyBusy||(!force&&state&&state.history_rev===historyRev))return;historyBusy=true;const current=key,rev=state?.history_rev;try{const data=await request('/api/history');if(key===current&&connected){logs=Array.isArray(data.events)?data.events:[];activity=Array.isArray(data.activity)?data.activity:[];historyRev=rev;renderHistory();renderActivity()}}catch(e){if(key===current)message('Không đọc được nhật ký: '+e.message)}finally{historyBusy=false}}
 el('connect').onclick=()=>{key=el('key').value.trim().toLowerCase();if(!/^[a-f0-9]{32}$/.test(key)){key='';message('Mã phải có 32 ký tự HEX.');return;}message('');wifiSwitching=false;if(!el('remember').checked)try{localStorage.removeItem('andy-pair-key')}catch(e){}refresh()};
 el('logout').onclick=forget;el('wifisetup').onclick=wifiSetup;el('rotatekey').onclick=rotateKey;
 el('remember').onchange=()=>{try{if(!el('remember').checked)localStorage.removeItem('andy-pair-key');else if(connected&&key)localStorage.setItem('andy-pair-key',key)}catch(e){}};
@@ -922,15 +1010,16 @@ el('alarmoff').onclick=()=>command({op:'alarm_off'});el('beeptest').onclick=el('
 $all('[data-dev]').forEach(b=>b.onclick=()=>command({op:'set',device:b.dataset.dev,state:b.dataset.state}));
 $all('[data-page]').forEach(b=>b.onclick=()=>navigate(b.dataset.page));el('toDevices').onclick=()=>navigate('devices');el('settingsShortcut').onclick=el('toAlarm').onclick=()=>navigate('settings');
 $all('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;$all('[data-filter]').forEach(x=>x.classList.toggle('selected',x===b));renderHistory()});
+el('toActivity').onclick=()=>navigate('activity');
+$all('[data-act-filter]').forEach(b=>b.onclick=()=>{actFilter=b.dataset.actFilter;$all('[data-act-filter]').forEach(x=>x.classList.toggle('selected',x===b));renderActivity()});
+el('clearActivity').onclick=async()=>{if(confirm('Xóa nhật ký hoạt động trên Andy cho mọi thiết bị?')&&await command({op:'activity_clear'}))loadHistory(true)};
 el('clearHistory').onclick=async()=>{if(confirm('Xóa nhật ký cảnh báo trên Andy cho mọi thiết bị?')&&await command({op:'history_clear'}))loadHistory(true)};
 el('darkTheme').onclick=()=>theme(false);el('lightTheme').onclick=()=>theme(true);
 const d=new Date();text('date',d.toLocaleDateString('vi-VN',{weekday:'long',day:'numeric',month:'long',year:'numeric'}));text('greeting',d.getHours()<12?'Chào buổi sáng':d.getHours()<18?'Chào buổi chiều':'Chào buổi tối');
 controls();
 setInterval(()=>{if(key&&!wifiSwitching)refresh();if(lastMessage&&Date.now()-lastMessage>7000){text('message','');lastMessage=0;}},1000);
 (async()=>{try{const r=await fetch('/api/info',{cache:'no-store'});if(r.ok){const data=await r.json();text('deviceurl','http://'+data.id+'.local:8080');}}catch(e){}try{theme(localStorage.getItem('andy-theme')==='light');const saved=localStorage.getItem('andy-pair-key');if(saved&&/^[a-f0-9]{32}$/.test(saved)&&!key){el('key').value=saved;el('remember').checked=true;el('connect').click();}}catch(e){}})();
-
-</script></body></html>
-)HTML";
+</script></body></html>)HTML";
 
 public:
     void SetWifiSetupCallback(std::function<void()> cb) { wifi_setup_callback_ = std::move(cb); }
